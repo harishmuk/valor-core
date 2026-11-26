@@ -91,8 +91,18 @@ export async function advancePlayRun(eng: Engine, tx: Tx, prId: string): Promise
     const st = pr.steps[step.id];
     if (st.status === "pending") {
       if (handlers.has(step.id)) continue;
-      if (!deps(step).every((d) => finished(pr.steps[d]))) continue;
-      await startStep(eng, tx, pr, step);
+      const cur = tx.s.playRuns.get(prId)!;
+      const ds = deps(step);
+      if (!ds.every((d) => finished(cur.steps[d]))) continue;
+      if (ds.length && ds.every((d) => cur.steps[d].status === "skipped")) {
+        patch(step.id, { status: "skipped", output: { skipped: "predecessors skipped" } });
+        continue;
+      }
+      if (step.when && !conditionsHold(step.when, stepCtx(eng, cur))) {
+        patch(step.id, { status: "skipped", output: { skipped: "condition false" } });
+        continue;
+      }
+      await startStep(eng, tx, cur, step);
     } else if (st.status === "running" || st.status === "waiting") {
       await checkStep(eng, tx, pr, step, handlers);
     }
@@ -102,7 +112,6 @@ export async function advancePlayRun(eng: Engine, tx: Tx, prId: string): Promise
   if (failed) return finishPlayRun(eng, tx, after.id, "failed", `step ${failed.id}: ${after.steps[failed.id].error ?? "failed"}`);
   const busy = steps.some((s) => ["running", "waiting"].includes(after.steps[s.id].status));
   if (!busy && mainline.every((s) => finished(after.steps[s.id]))) finishPlayRun(eng, tx, after.id, "done");
-  void patch;
 }
 
 async function startStep(eng: Engine, tx: Tx, pr: PlayRun, step: StepDef, extra: Record<string, unknown> = {}) {
@@ -148,6 +157,7 @@ async function startStep(eng: Engine, tx: Tx, pr: PlayRun, step: StepDef, extra:
         const output = await mod.default({
           ...ctx,
           now: tx.now,
+          list: (name: string) => tx.s.lists.get(name) ?? new Set<string>(),
           query: (source: string, query: string, params: Record<string, unknown> = {}) => queryInTx(eng, tx, null, pr.initiator, pr.goal_id, source, query, params),
         });
         patch({ status: "done", output: output ?? null });
@@ -317,6 +327,13 @@ function cond(event: Record<string, unknown>, c: { field: string; op: string; va
   return false;
 }
 
+/** Evaluates a code-only condition set: every `all` holds and, when `any` is given, at least one of it. */
+export function conditionsHold(set: { all?: { field: string; op: string; value?: unknown }[]; any?: { field: string; op: string; value?: unknown }[] }, ctx: Record<string, unknown>): boolean {
+  const all = (set.all ?? []).every((c) => cond(ctx, c));
+  const any = !(set.any ?? []).length || (set.any ?? []).some((c) => cond(ctx, c));
+  return all && any;
+}
+
 /**
  * A listener only watches: its filter is code, never judgment. A match opens a play run (or appends to a list
  * such as a suppression list) under a goal. Dedupe keys work across all listeners, so one email never makes two runs.
@@ -346,11 +363,10 @@ export async function ingestEventInto(eng: Engine, tx: Tx, source: string, event
       out.push({ listener: l.id, outcome: "inactive" });
       continue;
     }
-    const all = l.filter.all.every((c) => cond(event, c));
-    const any = !l.filter.any.length || l.filter.any.some((c) => cond(event, c));
+    const matched = conditionsHold(l.filter, event);
     const key = `${String(render(l.dedupe_key, { event }))}`;
     const ids = { actor: `listener:${l.id}`, goalId: l.action.kind === "start_play" ? l.action.goal : undefined };
-    if (!(all && any)) {
+    if (!matched) {
       eng.emit(tx, "listener.event", { listener: l.id, source, matched: false }, ids);
       out.push({ listener: l.id, outcome: "no_match" });
       continue;

@@ -230,6 +230,11 @@ export async function queryInTx(eng: Engine, tx: Tx, agent: string | null, initi
   return rows;
 }
 
+/** When a check runs for a step with draft, approve, then go. */
+function checkPhase(c: { kind: string; phase?: "draft" | "act" | "both" }): "draft" | "act" | "both" {
+  return c.phase ?? (c.kind === "evidence" || c.kind === "read_back" ? "act" : "draft");
+}
+
 function actedBeforeGo(run: Run, sub: Submission): Evidence | undefined {
   const issued = run.goahead?.issued_at;
   return sub.evidence.find((e) => e.acted_at && (!issued || new Date(e.acted_at) < new Date(issued)));
@@ -252,8 +257,8 @@ async function verify(eng: Engine, tx: Tx, t: Task, run: Run) {
     const keyed = sub.evidence.some((e) => e.idempotency_key === key);
     const results: CheckResult[] = [{ id: "idempotency-key", pass: keyed, reasons: keyed ? [] : [`no evidence carries the idempotency key ${key}`] }];
     const rows = await readBack(eng, tx, t, sub);
-    const later = (t.checks ?? []).filter((c) => c.kind === "evidence" || c.kind === "read_back");
-    results.push(...(await runChecks({ ...t, checks: later }, sub, { play, readBack: rows, rubric: eng.rubric })));
+    const later = (t.checks ?? []).filter((c) => checkPhase(c) !== "draft");
+    results.push(...(await runChecks({ ...t, checks: later }, sub, { play, readBack: rows, rubric: eng.rubric, draft: findDraft(tx.s, t), phase: "act" })));
     if (!allPass(results)) return attemptFailed(eng, tx, t, run, "rework", failReasons(results), "check");
     return closeDone(eng, tx, t, run, sub, results);
   }
@@ -269,7 +274,9 @@ async function verify(eng: Engine, tx: Tx, t: Task, run: Run) {
   }
 
   const rows = await readBack(eng, tx, t, sub);
-  const results = await runChecks(t, sub, { play, readBack: rows, rubric: eng.rubric });
+  // A draft is checked as a draft: proof that only exists after acting (read-back, act evidence) waits for the act phase.
+  const draftChecks = run.phase === "draft" ? (t.checks ?? []).filter((c) => checkPhase(c) !== "act") : t.checks;
+  const results = await runChecks({ ...t, checks: draftChecks }, sub, { play, readBack: rows, rubric: eng.rubric });
   if (!allPass(results)) return attemptFailed(eng, tx, t, run, "rework", failReasons(results), "check");
 
   if (t.eval) return closeDone(eng, tx, t, run, sub, results);

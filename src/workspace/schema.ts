@@ -7,6 +7,11 @@ import { z } from "zod";
 
 const duration = z.union([z.string().regex(/^(\d+(\.\d+)?\s*[smhdw]\s*)+$/), z.number()]);
 
+export const Condition = z.object({ field: z.string(), op: z.enum(["eq", "neq", "in", "contains", "ends_with", "starts_with", "matches", "exists"]), value: z.unknown().optional() });
+/** Code-only test over a context object: every `all` condition holds and, if any are listed, at least one `any`. */
+export const ConditionSet = z.object({ all: z.array(Condition).default([]), any: z.array(Condition).default([]) });
+export type ConditionSet = z.infer<typeof ConditionSet>;
+
 export const VerifyMode = z.enum(["auto", "peer", "owner", "outcome"]);
 export type VerifyMode = z.infer<typeof VerifyMode>;
 
@@ -19,6 +24,12 @@ export const CheckDef = z.object({
   kinds: z.array(z.string()).optional(),
   /** rubric: the question a reviewer or model answers about the deliverable */
   rubric: z.string().optional(),
+  /**
+   * For steps with draft, approve, then go: "draft" checks the draft, "act" checks what the agent reports after
+   * acting, "both" checks each. Default: read_back and evidence checks run after acting, the rest on the draft.
+   * Steps without an approval run every check once.
+   */
+  phase: z.enum(["draft", "act", "both"]).optional(),
 });
 export type CheckDef = z.infer<typeof CheckDef>;
 
@@ -38,6 +49,11 @@ const base = {
   title: z.string().optional(),
   /** Steps start after these steps finish. Default: the previous step. [] starts with the run. */
   after: z.array(z.string()).optional(),
+  /**
+   * Code-only condition over the run (inputs, steps.<id>.output, goal). False: the step is skipped.
+   * A step whose predecessors were all skipped is skipped too, so one condition can end a branch.
+   */
+  when: ConditionSet.optional(),
 };
 
 export const AgentStep = z.object({
@@ -183,12 +199,11 @@ export const SourceDef = z.object({
 });
 export type SourceDef = z.infer<typeof SourceDef>;
 
-export const Condition = z.object({ field: z.string(), op: z.enum(["eq", "neq", "in", "contains", "ends_with", "starts_with", "matches", "exists"]), value: z.unknown().optional() });
 export const ListenerDef = z.object({
   id: z.string(),
   source: z.string(),
   /** code-only filter: every condition must hold. Judgment belongs in the first agent task of the run. */
-  filter: z.object({ all: z.array(Condition).default([]), any: z.array(Condition).default([]) }).default({ all: [], any: [] }),
+  filter: ConditionSet.default({ all: [], any: [] }),
   dedupe_key: z.string(),
   action: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("start_play"), play: z.string(), goal: z.string(), inputs: z.record(z.string(), z.unknown()).default({}) }),

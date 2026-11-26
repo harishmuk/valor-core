@@ -17,6 +17,10 @@ export interface CheckEnv {
   /** rows read back from the owning system for a pointer output */
   readBack?: Record<string, unknown>[];
   /** optional model port for rubric checks; returns fixed fields only */
+  /** after acting: the draft the owner approved, so a check can compare what was done with what was approved */
+  draft?: unknown;
+  /** "act": checking what an agent reports after acting; the record schema was already checked on the approved draft */
+  phase?: "act";
   rubric?: (question: string, deliverable: unknown, task: Task) => Promise<{ pass: boolean; reasons: string[] }>;
 }
 
@@ -39,7 +43,7 @@ export async function runChecks(task: Task, sub: Submission, env: CheckEnv): Pro
   if (!task.eval && !task.review_of && sourceKinds(sub.evidence).length === 0)
     out.push({ id: "evidence-required", pass: false, reasons: ["no checkable evidence: a text claim alone cannot pass"] });
   for (const c of task.checks) out.push(await runCheck(c, task, sub, env));
-  if (task.output.kind === "record" && task.output.schema && env.play && !task.checks.some((c) => c.kind === "schema")) {
+  if (env.phase !== "act" && task.output.kind === "record" && task.output.schema && env.play && !task.checks.some((c) => c.kind === "schema")) {
     out.push(await runCheck({ id: "output-schema", kind: "schema" }, task, sub, env));
   }
   return out;
@@ -68,7 +72,7 @@ async function runCheck(c: CheckDef, task: Task, sub: Submission, env: CheckEnv)
       if (!c.run || !env.play) return { id: c.id, pass: false, reasons: ["code check has no module"] };
       const mod = await import(pathToFileURL(playFile(env.play, c.run)).href);
       try {
-        const r = await mod.default(deliverable, { inputs: task.inputs, evidence: sub.evidence, read_back: env.readBack, task: { id: task.id, goal_id: task.goal_id } });
+        const r = await mod.default(deliverable, { inputs: task.inputs, evidence: sub.evidence, read_back: env.readBack, draft: env.draft, task: { id: task.id, goal_id: task.goal_id, play_id: task.play_id, step_id: task.step_id } });
         if (typeof r === "boolean") return { id: c.id, pass: r, reasons: r ? [] : [`${c.id} failed`] };
         return { id: c.id, pass: Boolean(r?.pass), reasons: r?.reasons ?? [] };
       } catch (err: any) {

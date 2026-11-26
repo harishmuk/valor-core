@@ -47,7 +47,13 @@ export const httpJsonConnector: Connector = {
   },
 };
 
-export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "http-json": httpJsonConnector };
+/**
+ * Workspace data as a read-only source: the same JSON-file reader, named for real use (campaign settings,
+ * do-not-contact exports, anything a person keeps as a file next to the workspace).
+ */
+export const jsonFileConnector: Connector = fixtureConnector;
+
+export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "json-file": jsonFileConnector, "http-json": httpJsonConnector };
 
 export function mask(rows: Record<string, unknown>[], fields: string[]): Record<string, unknown>[] {
   if (!fields.length) return rows;

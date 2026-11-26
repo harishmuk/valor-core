@@ -28,7 +28,7 @@ The ledger is an append-only event log. State is the log replayed, so every task
 | | |
 |---|---|
 | **Goal** | `goals/<id>/GOAL.md`: owner, done-when, metric. The owner is the reviewer and the only identity whose approvals count. |
-| **Play** | `plays/<id>/PLAY.md`: steps (agent, code, wait, wait_event, approval, children), checks, outputs, approvals, pacing, guards, outcome check. Each execution is a play run. |
+| **Play** | `plays/<id>/PLAY.md`: steps (agent, code, wait, wait_event, approval, children), checks, outputs, approvals, pacing, guards, outcome check. A step can carry a code-only `when` condition; a false one skips the step, and steps that follow only skipped steps skip too. Each execution is a play run. |
 | **Task** | One unit of agent work inside a play run (or ad hoc). |
 | **Skill** | `skills/<id>/SKILL.md`, the plain industry standard: how to do a task. |
 | **Playbook** | A folder of plays and skills. `playbook.yaml` can `extend` another; the nearest layer wins, and `override: true` merges a play over the one below it. |
@@ -45,7 +45,7 @@ The inbox is a query over open items, not a place: `valor inbox`.
 
 ## Draft, approve, go
 
-An agent step with `approval:` runs in two phases. The agent drafts; the owner approves (one item, a batch, or a standing approval with limits); VALOR then releases a go-ahead in a paced slot (daily cap, time windows in the recipient's zone, freeze dates) after running guards. The agent acts with an idempotency key and reports evidence. Acting before the go-ahead is a breach on the agent's scorecard.
+An agent step with `approval:` runs in two phases. The agent drafts; the owner approves (one item, a batch, or a standing approval with limits); VALOR then releases a go-ahead in a paced slot (daily cap, time windows in the recipient's zone, freeze dates) after running guards. The agent acts with an idempotency key and reports evidence. Acting before the go-ahead is a breach on the agent's scorecard. Checks run in the phase they belong to: by default the draft gets the content checks and the report after acting gets the read-back and evidence checks; a check can say `phase: draft | act | both`, and an act-phase code check sees the approved draft, so it can prove that what was done is what was approved.
 
 ## Use it
 

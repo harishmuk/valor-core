@@ -1,0 +1,9 @@
+id: records
+kind: other
+connector: { type: fixture, data: sources/data/records.json }
+description: Recorded data for tests
+masked_fields: [secret_note]
+budget_per_task_usd: 1
+queries:
+  get_item: { params: [id], cost_usd: 0.1 }
+  replies: { params: [to], cost_usd: 0 }

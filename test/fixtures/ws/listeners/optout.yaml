@@ -1,0 +1,8 @@
+id: optout
+source: inbox
+filter:
+  all:
+    - { field: subject, op: matches, value: "^unsubscribe" }
+dedupe_key: "optout-{{event.message_id}}"
+action: { kind: append_list, list: suppression, value: "{{event.from}}" }
+trust: low

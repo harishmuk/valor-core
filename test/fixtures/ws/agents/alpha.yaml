@@ -1,0 +1,7 @@
+id: alpha
+name: Alpha
+task_types: [note, message, record-update]
+reach: { kind: fixture }
+acts_as: [mailbox]
+data_access: [work]
+limits: { concurrency: 5, cost_per_run_usd: 0.2 }

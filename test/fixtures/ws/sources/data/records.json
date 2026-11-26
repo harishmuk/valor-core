@@ -1,0 +1,4 @@
+{
+  "get_item": [{ "id": "X-1", "status": "updated", "secret_note": "hidden" }],
+  "replies": [{ "to": "dana@example.test", "kind": "replied" }]
+}

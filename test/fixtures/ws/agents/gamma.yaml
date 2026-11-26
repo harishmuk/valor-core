@@ -1,0 +1,7 @@
+id: gamma
+name: Gamma
+task_types: [note, message, record-update]
+reach: { kind: fixture }
+acts_as: []
+data_access: [work]
+limits: { concurrency: 5, cost_per_run_usd: 0.1 }

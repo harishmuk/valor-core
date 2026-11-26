@@ -1,0 +1,59 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { SourceDef } from "../workspace/schema.js";
+import type { SecretStore } from "../adapters/secrets.js";
+
+/**
+ * Port: a connector type reads one kind of source, read-only. Agents call named queries through VALOR,
+ * never raw SQL or raw API calls, so every call can be checked, logged, masked and budgeted.
+ */
+export interface Connector {
+  query(source: SourceDef, query: string, params: Record<string, unknown>, ctx: { secrets: SecretStore; root: string }): Promise<Record<string, unknown>[]>;
+}
+
+/** Reads recorded data from a JSON file: { "<query>": [rows] }. Rows match when every param equals the row's field. Used by tests and replays. */
+export const fixtureConnector: Connector = {
+  async query(source, query, params, { root }) {
+    const file = resolve(root, String((source.connector as any).data));
+    const data = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, unknown>[]>;
+    const rows = data[query] ?? [];
+    return rows.filter((r) => Object.entries(params).every(([k, v]) => v === undefined || String(r[k]) === String(v)));
+  },
+};
+
+/**
+ * Generic read-only HTTP JSON connector. Each named query declares `path` (with {param} placeholders)
+ * and optionally `rows` (dotted path to the array in the response). Only GET is ever sent.
+ */
+export const httpJsonConnector: Connector = {
+  async query(source, query, params, { secrets }) {
+    const c = source.connector as any;
+    const q = source.queries[query] as any;
+    let path = String(q.path ?? "");
+    const rest: Record<string, string> = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (path.includes(`{${k}}`)) path = path.replace(`{${k}}`, encodeURIComponent(String(v)));
+      else if (v !== undefined) rest[k] = String(v);
+    }
+    const url = new URL(path, c.base_url);
+    for (const [k, v] of Object.entries(rest)) url.searchParams.set(k, v);
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (source.credentials) headers[c.auth_header ?? "authorization"] = (c.auth_prefix ?? "Bearer ") + (await secrets.get(source.credentials));
+    const res = await fetch(url, { method: "GET", headers });
+    if (!res.ok) throw new Error(`${source.id}.${query}: HTTP ${res.status}`);
+    let body: any = await res.json();
+    if (q.rows) for (const p of String(q.rows).split(".")) body = body?.[p];
+    return Array.isArray(body) ? body : body ? [body] : [];
+  },
+};
+
+export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "http-json": httpJsonConnector };
+
+export function mask(rows: Record<string, unknown>[], fields: string[]): Record<string, unknown>[] {
+  if (!fields.length) return rows;
+  return rows.map((r) => {
+    const o = { ...r };
+    for (const f of fields) if (f in o) o[f] = "***";
+    return o;
+  });
+}

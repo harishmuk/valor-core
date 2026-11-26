@@ -1,0 +1,7 @@
+grants:
+  - { id: g1, principal: "agent:alpha", resource: "collection:work", role: reader, granted_by: owner }
+  - { id: g2, principal: "agent:beta", resource: "collection:work", role: reader, granted_by: owner }
+  - { id: g3, principal: "agent:alpha", resource: "collection:finance", role: reader, granted_by: owner }
+  - { id: g4, principal: "agent:alpha", resource: "source:records", role: query, granted_by: owner }
+  - { id: g5, principal: "agent:beta", resource: "source:records", role: query, granted_by: owner }
+  - { id: g6, principal: "initiator:trust:low", resource: "collection:work", role: reader, granted_by: owner }

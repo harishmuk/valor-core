@@ -1,0 +1,11 @@
+id: inbound
+source: inbox
+filter:
+  all:
+    - { field: from, op: ends_with, value: "@client.test" }
+dedupe_key: "{{event.message_id}}"
+action: { kind: start_play, play: write-note, goal: sample, inputs: { topic: "{{event.subject}}" } }
+route: { preferred_agent: beta }
+response_time: { claim: 15m, done: 2h }
+limits: { per_hour: 2 }
+trust: low

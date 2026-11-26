@@ -1,3 +1,101 @@
 # VALOR core
 
-Verified Agent-work Ledger of Outcomes & Refinement.
+**Verified Agent-work Ledger of Outcomes & Refinement.**
+
+VALOR drives work through agents you already run and makes sure it is actually done. You give it a goal and a definition of done. It assigns tasks to agents, chases them, checks what comes back, sends it back for rework or to another agent, escalates to you when it must, writes verified results as records, and learns from what happened. It verifies the agents' *work*, not the agents.
+
+This repository is the core: the same for everyone, with no domain built in. Domain knowledge arrives as **playbooks** (folders of plays that can extend other playbooks), and each customer's **workspace** is the last layer on top.
+
+VALOR is not tied to a model, an interface or an infrastructure. Everything concrete sits behind a port, and the core ships simple local adapters. It runs fully from a terminal, Claude Code or Codex: state, corrections and records are files, and the `valor` CLI and MCP server are the controls. A dashboard is optional.
+
+## The loop
+
+```
+assign -> wake -> chase -> verify -> rework / reassign -> escalate -> close -> learn
+```
+
+- **Assign**: route by scorecard (first-pass rate, then cost), a preferred agent, `acts_as`, concurrency, and eval gates.
+- **Wake / chase**: nudge a quiet agent, re-invoke once, then time out and reassign with a handoff note.
+- **Verify**: checks are schema, code, evidence, rubric (by a peer agent) and read-back. Nothing is done without evidence.
+- **Rework / reassign / escalate**: two rework rounds, two agents, then the goal owner's inbox.
+- **Close**: only code writes a record, after checks pass. A share of closed work is rechecked.
+- **Learn**: timing tunes itself; owner corrections become proposed eval cases; repeated ad-hoc work becomes a proposed play. Instruction and check changes are never applied silently.
+
+The ledger is an append-only event log. State is the log replayed, so every task has a full trace (`valor trace <id>`).
+
+## Concepts
+
+| | |
+|---|---|
+| **Goal** | `goals/<id>/GOAL.md`: owner, done-when, metric. The owner is the reviewer and the only identity whose approvals count. |
+| **Play** | `plays/<id>/PLAY.md`: steps (agent, code, wait, wait_event, approval, children), checks, outputs, approvals, pacing, guards, outcome check. Each execution is a play run. |
+| **Task** | One unit of agent work inside a play run (or ad hoc). |
+| **Skill** | `skills/<id>/SKILL.md`, the plain industry standard: how to do a task. |
+| **Playbook** | A folder of plays and skills. `playbook.yaml` can `extend` another; the nearest layer wins, and `override: true` merges a play over the one below it. |
+| **Agents** | `agents/<id>.yaml`: how VALOR reaches them (email, MCP, fixture), what they may act as, limits. Agents own their tools; VALOR never acts for them. |
+| **Sources** | Read-only data VALOR fetches for agents through read-only tokens, with masked fields and budgets. |
+| **Grants** | `grants.yaml`: default deny. Access is what both the agent and the initiator of the work allow. |
+| **Listeners** | Code-only filters on inbound events (no model). They start play runs or append to lists, with dedupe and rate limits. Outside content runs at low trust. |
+| **Guards** | Workspace-wide rules checked at the moment an action is released (block, pause the play, alert). |
+| **Corrections** | `corrections/*.yaml`: schema-checked, append-only, authenticated. Approve, rework, reject, answer, cancel, note, withdraw, including standing approvals and batch approvals with exceptions. |
+| **Records** | `records/<type>/<id>.md`: versioned markdown + YAML, written only by code after validation. |
+| **Evals** | `plays/<id>/evals/*.md`: cases replayed as prepare-only tasks; scores gate routing. |
+
+The inbox is a query over open items, not a place: `valor inbox`.
+
+## Draft, approve, go
+
+An agent step with `approval:` runs in two phases. The agent drafts; the owner approves (one item, a batch, or a standing approval with limits); VALOR then releases a go-ahead in a paced slot (daily cap, time windows in the recipient's zone, freeze dates) after running guards. The agent acts with an idempotency key and reports evidence. Acting before the go-ahead is a breach on the agent's scorecard.
+
+## Use it
+
+```sh
+npm install && npm run build
+npx valor init my-workspace && cd my-workspace
+npx valor validate
+npx valor goal new hiring --title "Hire a designer" --owner me --done-when "Offer accepted"
+npx valor play run <play> --goal hiring --inputs '{"role":"designer"}'
+npx valor tick --every 60          # or a cron / Cloud Scheduler job running `valor tick`
+npx valor inbox
+npx valor approve <id>             # or rework / reject / answer / cancel / note
+npx valor trace <task id>
+npx valor mcp                      # owner tools over MCP; `valor mcp --agent <id>` for the agent contract
+```
+
+`valor --help` lists every command.
+
+## Ports and the adapters in core
+
+| Port | In core | Deployment adapters (separate) |
+|---|---|---|
+| Event store | memory, JSONL file (locked), Postgres (append-only trigger) | |
+| Secrets | env, memory | Google Secret Manager |
+| Objects | local folder | GCS |
+| Git | git CLI, none | |
+| Mail transport | memory, outbox folder | Gmail |
+| Agent bindings | pull (MCP / API), email, fixture | |
+| Connectors | fixture, HTTP JSON | Drive, CRM, ... |
+| Approval identity | git signature, local CLI (opt in), chat (via a verifier port) | |
+
+The Google stack is the default reference deployment, and each piece is swappable.
+
+## Layout
+
+```
+src/ledger      events, state, replay
+src/engine      loop, plays, checks, approvals, pacing, guards, permissions, context, evals, learn, queries
+src/agents      email and fixture bindings
+src/adapters    event stores, secrets, objects, git
+src/workspace   file schemas and layered loading
+src/cli, src/mcp  the controls
+test/           fixture agents and a sample workspace; no real data
+```
+
+## Tests
+
+```sh
+npm test        # vitest
+npm run typecheck
+```
+
+See [docs/BUILD.md](docs/BUILD.md) for how this core maps to the implementation plan and what comes next.

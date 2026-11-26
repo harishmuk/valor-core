@@ -1,0 +1,27 @@
+name: sample
+owners:
+  owner:
+    email: owner@example.test
+    signing_keys: []
+    chat_ids: [chat-owner]
+  someone-else:
+    email: other@example.test
+auth:
+  methods: [git-signature, local-cli, chat]
+  local_cli_principal: owner
+playbooks: [playbooks/layer]
+collections:
+  work: { paths: [context/work], sensitivity: private }
+  finance: { paths: [context/finance], sensitivity: restricted }
+mailbox: { address: valor@valor.test, domain: valor.test }
+adapters:
+  events: { kind: memory }
+loop:
+  nudge_after: 30m
+  lease: 2h
+  reinvokes: 1
+  rework_rounds: 2
+  agents_before_escalate: 2
+  recheck_rate: 0
+  cold_start_runs: 0
+inbox: { daily_budget: 10 }

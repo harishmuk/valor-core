@@ -1,0 +1,5 @@
+id: mailer
+name: Mailer
+task_types: [mail-note]
+reach: { kind: email, address: mailer@agent.test, sending_domain: agent.test }
+limits: { concurrency: 2, cost_per_run_usd: 0.05 }

@@ -32,9 +32,10 @@ The ledger is an append-only event log. State is the log replayed, so every task
 | **Task** | One unit of agent work inside a play run (or ad hoc). |
 | **Skill** | `skills/<id>/SKILL.md`, the plain industry standard: how to do a task. |
 | **Playbook** | A folder of plays and skills. `playbook.yaml` can `extend` another; the nearest layer wins, and `override: true` merges a play over the one below it. |
-| **Agents** | `agents/<id>.yaml`: how VALOR reaches them (email, MCP, fixture), what they may act as, limits. Agents own their tools; VALOR never acts for them. |
+| **Agents** | `agents/<id>.yaml`: how VALOR reaches them (email, MCP, fixture), what they may act as, limits. Agents bring their own tools; company accounts they need come from VALOR as resources. |
+| **Resources** | `resources/<id>.yaml`: a company account VALOR holds in its vault (a mailbox, a calendar, a CRM) and the actions it allows. The credential stays in the secret store. VALOR performs an owner-approved action itself (`approval.act`), or an agent asks through `act` under a grant that names the resource and action. Rehearsal never acts. |
 | **Sources** | Read-only data VALOR fetches for agents through read-only tokens, with masked fields and budgets. |
-| **Grants** | `grants.yaml`: default deny. Access is what both the agent and the initiator of the work allow. |
+| **Grants** | `grants.yaml`: default deny. Access is what both the agent and the initiator of the work allow. `act` on `resource:<id>#<action>` lends a company resource; read grants never imply it. |
 | **Listeners** | Code-only filters on inbound events (no model). They start play runs or append to lists, with dedupe and rate limits. Outside content runs at low trust. |
 | **Guards** | Workspace-wide rules checked at the moment an action is released (block, pause the play, alert). |
 | **Corrections** | `corrections/*.yaml`: schema-checked, append-only, authenticated. Approve, rework, reject, answer, cancel, note, withdraw, including standing approvals and batch approvals with exceptions. |
@@ -79,6 +80,7 @@ in `valor.yaml` (`mode: live`) once `valor doctor` shows nothing left to do.
 | Objects | local folder, GCS | |
 | Git | git CLI, none | |
 | Mail transport | memory, outbox folder, Gmail (agent addresses only) | |
+| Actuators (company resources) | fixture (records to a file), Gmail send | Calendar, CRM, ... |
 | Agent bindings | pull (MCP / API), email, fixture | |
 | Connectors | fixture, JSON file, HTTP JSON, Gmail (read-only) | Drive, CRM, ... |
 | Approval identity | git signature, local CLI (opt in), chat (via a verifier port) | |

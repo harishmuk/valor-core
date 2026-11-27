@@ -77,6 +77,13 @@ export async function readiness(ws: Workspace, issues: Issue[], secrets: SecretS
     if (src.connector.type === "fixture") fixtures.push(src.id);
     if (src.credentials) await secretCheck(secrets, src.credentials, `source ${src.id}`, add);
   }
+  const resFixtures: string[] = [];
+  for (const r of ws.resources.values()) {
+    if (r.actuator.type === "fixture") resFixtures.push(r.id);
+    if (r.credentials) await secretCheck(secrets, r.credentials, `resource ${r.id}`, add);
+  }
+  if (resFixtures.length) add("resources", "todo", `rehearsal actuators, not connected company accounts: ${resFixtures.join(", ")}`);
+  else if (ws.resources.size) add("resources", "ok", `${ws.resources.size} company resources connected through the vault`);
   if (fixtures.length) add("sources", "todo", `recorded fixture data, not live connectors: ${fixtures.join(", ")}`);
   else add("sources", "ok", `${ws.sources.size} sources on live connectors`);
 

@@ -1,8 +1,8 @@
 import type { GrantDef } from "../workspace/schema.js";
 import type { Initiator } from "../ledger/state.js";
 
-const RANK: Record<GrantDef["role"], number> = { none: 0, query: 1, reader: 2, proposer: 3 };
-export type Need = "query" | "reader" | "proposer";
+const RANK: Record<GrantDef["role"], number> = { none: 0, query: 1, reader: 2, proposer: 3, act: 4 };
+export type Need = "query" | "reader" | "proposer" | "act";
 
 export interface Decision {
   allowed: boolean;
@@ -20,6 +20,8 @@ function covers(grant: GrantDef, resource: string): boolean {
 function find(grants: GrantDef[], principal: string, resource: string, need: Need, goalId: string | undefined, now: Date): GrantDef | undefined {
   const matching = grants.filter(
     (g) =>
+      // act is its own kind of access: it is granted only on resources, and a read grant never implies it
+      (need === "act" ? g.role === "act" || g.role === "none" : g.role !== "act") &&
       g.principal === principal &&
       covers(g, resource) &&
       (!g.conditions.goals || (goalId !== undefined && g.conditions.goals.includes(goalId))) &&

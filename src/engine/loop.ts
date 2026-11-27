@@ -490,6 +490,27 @@ async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
   eng.emit(tx, "goahead.issued", { key: ga.key, action: t.approval?.action }, { task: t, run });
   eng.emit(tx, "run.phase", { phase: "act", lease_until: new Date(tx.now.getTime() + leaseMs).toISOString() }, { task: t, run });
   eng.emit(tx, "task.status", { status: "claimed", reason: "go-ahead issued" }, { task: t, run });
+  const plan = t.approval?.act;
+  if (plan) {
+    // VALOR carries out the approved action itself, with the company's credential from its vault. The agent drafted;
+    // it never holds the mailbox (or calendar, or account). The act-phase checks then verify it like any submission.
+    const rc = { inputs: t.inputs, task: t, draft: findDraft(tx.s, t) };
+    const resource = String(render(plan.resource, rc));
+    const params = render(plan.params, rc) as Record<string, unknown>;
+    tx.effects.push(async () => {
+      try {
+        const r = await eng.act(null, t.id, resource, plan.action, params, { key: ga.key });
+        await eng.submitAsValor(t.id, { summary: `VALOR performed ${resource}.${plan.action} after the owner's approval.`, evidence: r.evidence, pointer: r.pointer, cost_usd: 0 });
+      } catch (err: any) {
+        await eng.tx((tx2) => {
+          const task = tx2.s.tasks.get(t.id)!;
+          eng.emit(tx2, "resource.failed", { resource, action: plan.action, key: ga.key, error: String(err?.message ?? err) }, { task });
+          eng.openInbox(tx2, { kind: "alert", goal_id: t.goal_id, task_id: t.id, ask: `VALOR could not ${plan.action} through ${resource} for "${t.title}": ${err?.message ?? err}`, priority: t.priority + 2 }, { task });
+        });
+      }
+    });
+    return;
+  }
   const ctx = eng.wakeContext(tx.s, t, tx.s.runs.get(run.id)!);
   const payload = { token: ga.token, key: ga.key, valid_to: ga.valid_to, action: t.approval?.action ?? "" };
   tx.effects.push(() => eng.binding(run.agent).goAhead(ctx, payload));

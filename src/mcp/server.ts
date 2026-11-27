@@ -78,6 +78,14 @@ export function agentServer(eng: Engine, agentId: string): McpServer {
   server.registerTool("propose_context", { description: "Propose a new or corrected context item; the owner approves it.", inputSchema: { path: z.string(), content: z.string(), reason: z.string() } }, (c) => run(() => eng.proposeContext(agentId, c)));
   server.registerTool("search_context", { description: "Search the knowledge you may read for this task.", inputSchema: { task_id: z.string(), query: z.string() } }, ({ task_id, query }) => run(() => eng.searchContext(agentId, task_id, query)));
   server.registerTool("fetch", { description: "Run a source's named query through VALOR, permission-checked and logged.", inputSchema: { task_id: z.string(), source: z.string(), query: z.string(), params: z.record(z.string(), z.unknown()).optional() } }, ({ task_id, source, query, params }) => run(() => eng.fetch(agentId, task_id, source, query, params ?? {})));
+  server.registerTool(
+    "act",
+    {
+      description: "Use a company resource (a mailbox, a calendar, an account) through VALOR. VALOR holds the credential and performs the action if your grant allows it; actions that need the owner's approval work only after the go-ahead, under its idempotency key. Returns the evidence VALOR saw.",
+      inputSchema: { task_id: z.string(), resource: z.string(), action: z.string(), params: z.record(z.string(), z.unknown()).optional() },
+    },
+    ({ task_id, resource, action, params }) => run(() => eng.act(agentId, task_id, resource, action, params ?? {})),
+  );
   return server;
 }
 

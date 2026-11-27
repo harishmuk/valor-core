@@ -8,6 +8,7 @@ import {
   GoalFront,
   GrantDef,
   GuardFront,
+  ResourceDef,
   ListenerDef,
   PlayFront,
   SkillFront,
@@ -64,6 +65,7 @@ export interface Workspace {
   agents: Map<string, AgentDef>;
   sources: Map<string, SourceDef>;
   listeners: Map<string, ListenerDef>;
+  resources: Map<string, ResourceDef>;
   grants: GrantDef[];
   globalContext: string;
 }
@@ -238,6 +240,7 @@ export function loadWorkspace(rootIn: string, opts: { strict?: boolean } = {}): 
   const agents = yamlDir("agents", AgentDef);
   const sources = yamlDir("sources", SourceDef);
   const listeners = yamlDir("listeners", ListenerDef);
+  const resources = yamlDir("resources", ResourceDef);
   const grantsFile = join(root, "grants.yaml");
   const grants: GrantDef[] = [];
   if (existsSync(grantsFile)) {
@@ -260,6 +263,7 @@ export function loadWorkspace(rootIn: string, opts: { strict?: boolean } = {}): 
     agents,
     sources,
     listeners,
+    resources,
     grants,
     globalContext: existsSync(globalCtx) ? read(globalCtx) : "",
   };
@@ -297,6 +301,21 @@ function crossCheck(ws: Workspace, issues: Issue[]) {
   }
   for (const g of ws.goals.values())
     for (const p of g.front.plays) if (!ws.plays.has(p)) issues.push({ file: join(g.dir, "GOAL.md"), message: `goal allows unknown play "${p}"` });
+  for (const g of ws.grants)
+    if (g.resource.startsWith("resource:")) {
+      const [id, action] = g.resource.slice(9).split("#");
+      const r = ws.resources.get(id);
+      if (!r) issues.push({ file: "grants.yaml", message: `grant ${g.id} names unknown resource "${id}"` });
+      else if (action && !r.actions[action]) issues.push({ file: "grants.yaml", message: `grant ${g.id} names unknown action "${action}" on ${id}` });
+    }
+  for (const p of ws.plays.values())
+    for (const st of p.front.steps) {
+      const a = st.kind === "agent" ? st.approval?.act : undefined;
+      if (!a || a.resource.includes("{{")) continue;
+      const r = ws.resources.get(a.resource);
+      if (!r) issues.push({ file: join(p.dir, "PLAY.md"), message: `step ${st.id} acts through unknown resource "${a.resource}"` });
+      else if (!r.actions[a.action]) issues.push({ file: join(p.dir, "PLAY.md"), message: `step ${st.id}: resource ${a.resource} has no action ${a.action}` });
+    }
   for (const l of ws.listeners.values()) {
     if (l.action.kind === "start_play") {
       if (!ws.plays.has(l.action.play)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown play "${l.action.play}"` });

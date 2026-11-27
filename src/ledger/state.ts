@@ -47,7 +47,7 @@ export interface Task {
   verify_mode: VerifyMode;
   checks: CheckDef[];
   output: OutputDef;
-  approval?: { action: string; idempotency_key: string; paced: boolean };
+  approval?: { action: string; idempotency_key: string; paced: boolean; act?: { resource: string; action: string; params: Record<string, unknown> } };
   risk: "low" | "medium" | "high";
   skills: string[];
   requires_acts_as: string[];

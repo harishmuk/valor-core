@@ -129,13 +129,13 @@ export function rfc822(m: OutboundMail): string {
 /** Sends task mail to email agents from VALOR's mailbox. This is VALOR talking to agents; it never mails anyone else. */
 export class GmailMailTransport implements MailTransport {
   constructor(private o: { token: TokenProvider; user?: string; fetch?: Fetch; allow?: (to: string) => boolean }) {}
-  async send(m: OutboundMail) {
+  async send(m: OutboundMail, threadId?: string) {
     if (this.o.allow && !this.o.allow(m.to)) throw new Error(`refusing to mail ${m.to}: not a registered agent address`);
     const f = this.o.fetch ?? fetch;
     const res = await call(f, this.o.token, `https://gmail.googleapis.com/gmail/v1/users/${this.o.user ?? "me"}/messages/send`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ raw: b64url(Buffer.from(rfc822(m), "utf8")) }),
+      body: JSON.stringify({ raw: b64url(Buffer.from(rfc822(m), "utf8")), ...(threadId ? { threadId } : {}) }),
     });
     if (!res.ok) throw new Error(`Gmail send failed: HTTP ${res.status}`);
   }

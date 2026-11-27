@@ -69,7 +69,17 @@ export const AgentStep = z.object({
   output: OutputDef.default({ kind: "deliverable" }),
   /** Draft, approve, then go: the agent prepares, the owner approves, VALOR sends the go-ahead. */
   approval: z
-    .object({ action: z.string(), idempotency_key: z.string().default("{{task.id}}"), paced: z.boolean().default(false) })
+    .object({
+      action: z.string(),
+      idempotency_key: z.string().default("{{task.id}}"),
+      paced: z.boolean().default(false),
+      /**
+       * VALOR performs the approved action itself, through a company resource in its vault, instead of sending the agent
+       * a go-ahead. The agent only drafts; it never holds the credential. Templates see inputs, task and draft (the
+       * approved deliverable), e.g. { resource: "{{inputs.lane}}", action: send, params: { to: "{{draft.to}}" } }.
+       */
+      act: z.object({ resource: z.string(), action: z.string(), params: z.record(z.string(), z.unknown()).default({}) }).optional(),
+    })
     .optional(),
   risk: z.enum(["low", "medium", "high"]).default("low"),
   expected_duration: duration.optional(),
@@ -202,6 +212,33 @@ export const SourceDef = z.object({
 });
 export type SourceDef = z.infer<typeof SourceDef>;
 
+/**
+ * A company resource VALOR holds in its vault and lends out: a mailbox, a calendar, a CRM, a bank feed.
+ * The credential lives only in the secret store. VALOR performs actions on it through an actuator, either itself
+ * after an owner approval (approval.act) or for an agent whose grant names the resource and action.
+ */
+export const ResourceDef = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]*$/),
+  name: z.string().optional(),
+  kind: z.string(),
+  description: z.string().optional(),
+  /** how VALOR acts on it: { type: gmail, mailbox: a@b } or { type: fixture, data: file } */
+  actuator: z.object({ type: z.string() }).passthrough(),
+  /** secret://name holding the company's grant for this resource (e.g. an OAuth refresh token with send scope) */
+  credentials: z.string().regex(/^secret:\/\//).optional(),
+  actions: z.record(
+    z.string(),
+    z.object({
+      description: z.string().optional(),
+      params: z.array(z.string()).default([]),
+      /** owner: only after an owner approval's go-ahead (the default); grant: whenever the agent's grant allows */
+      requires: z.enum(["owner_approval", "grant"]).default("owner_approval"),
+    }),
+  ),
+  status: z.enum(["active", "paused"]).default("active"),
+});
+export type ResourceDef = z.infer<typeof ResourceDef>;
+
 export const ListenerDef = z.object({
   id: z.string(),
   source: z.string(),
@@ -237,9 +274,10 @@ export const GrantDef = z.object({
   id: z.string(),
   /** "agent:<id>" or "initiator:trust:low" / "initiator:trust:high" */
   principal: z.string().regex(/^(agent:[\w-]+|initiator:trust:(low|high))$/),
-  /** "collection:<id>", "source:<id>" or "source:<id>#<query>" */
-  resource: z.string().regex(/^(collection:[\w-]+|source:[\w-]+(#[\w-]+)?)$/),
-  role: z.enum(["reader", "query", "proposer", "none"]),
+  /** "collection:<id>", "source:<id>", "source:<id>#<query>", "resource:<id>" or "resource:<id>#<action>" */
+  resource: z.string().regex(/^(collection:[\w-]+|source:[\w-]+(#[\w-]+)?|resource:[\w-]+(#[\w-]+)?)$/),
+  /** act: use a company resource through VALOR (resource:... only) */
+  role: z.enum(["reader", "query", "proposer", "act", "none"]),
   conditions: z.object({ goals: z.array(z.string()).optional(), until: z.string().optional() }).default({}),
   granted_by: z.string(),
   reason: z.string().optional(),

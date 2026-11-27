@@ -57,7 +57,25 @@ export const httpJsonConnector: Connector = {
  */
 export const jsonFileConnector: Connector = fixtureConnector;
 
-export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "json-file": jsonFileConnector, "http-json": httpJsonConnector, gmail: gmailConnector(), mailbox: imapConnector(), dns: dnsConnector(), smartlead: smartleadConnector() };
+/**
+ * Time as a source, so recurring work is an ordinary listener (a standing goal): each query returns one row per
+ * period, keyed by the period, and `valor poll <source> <query>` delivers it once. queries: { daily: { every: 1d } }.
+ */
+export function clockConnector(now: () => Date = () => new Date()): Connector {
+  const unit: Record<string, number> = { m: 60e3, h: 3600e3, d: 86400e3 };
+  return {
+    async query(source, query) {
+      const every = String((source.queries[query] as any)?.every ?? "1d");
+      const m = /^(\d+)(m|h|d)$/.exec(every);
+      if (!m) throw new Error(`clock ${source.id}.${query}: bad every ${every}`);
+      const step = Number(m[1]) * unit[m[2]];
+      const start = new Date(Math.floor(now().getTime() / step) * step).toISOString();
+      return [{ key: `${query}:${start}`, period_start: start, every }];
+    },
+  };
+}
+
+export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "json-file": jsonFileConnector, "http-json": httpJsonConnector, gmail: gmailConnector(), mailbox: imapConnector(), dns: dnsConnector(), smartlead: smartleadConnector(), clock: clockConnector() };
 
 export function mask(rows: Record<string, unknown>[], fields: string[]): Record<string, unknown>[] {
   if (!fields.length) return rows;

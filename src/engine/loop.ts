@@ -474,6 +474,11 @@ async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
     list: (n) => tx.s.lists.get(n) ?? new Set(),
     issued_today: issuedToday,
   });
+  if (!res.ok && res.on_trip === "hold") {
+    // a condition that will pass on its own (a mailbox warming up): wait without alerting each tick
+    if (run.goahead?.waiting_on !== res.guard) eng.emit(tx, "goahead.waiting", { guard: res.guard, reason: res.reason }, { task: t, run });
+    return;
+  }
   if (!res.ok) {
     eng.emit(tx, "goahead.blocked", { guard: res.guard, reason: res.reason, on_trip: res.on_trip }, { task: t, run });
     eng.openInbox(tx, { kind: "alert", goal_id: t.goal_id, task_id: t.id, ask: `Guard ${res.guard} ${res.on_trip === "alert" ? "flagged" : "blocked"} "${t.title}": ${res.reason}`, priority: t.priority + 2 }, { task: t, run });

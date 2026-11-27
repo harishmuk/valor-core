@@ -288,7 +288,8 @@ export const GuardFront = z.object({
   id: z.string(),
   description: z.string(),
   applies_to: z.object({ labels: z.array(z.string()).optional(), plays: z.array(z.string()).optional() }).default({}),
-  on_trip: z.enum(["block", "pause_play", "alert"]).default("block"),
+  /** block: the task stops and the owner is told; hold: the go-ahead waits, re-checked every tick, and goes when the guard passes; alert: it goes, the owner is told */
+  on_trip: z.enum(["block", "pause_play", "alert", "hold"]).default("block"),
   approved_by: z.string(),
   version: z.number().int().positive().default(1),
 });

@@ -101,7 +101,7 @@ export interface Run {
   reinvokes: number;
   submissions: Submission[];
   outcome?: "accepted" | "rework" | "rejected" | "timed_out" | "abandoned" | "superseded" | "failed";
-  goahead?: { token: string; key: string; valid_from: string; valid_to: string; issued_at?: string; slot?: string; held_at?: string };
+  goahead?: { token: string; key: string; valid_from: string; valid_to: string; issued_at?: string; slot?: string; held_at?: string; waiting_on?: string };
   play_version?: number;
   cost_usd: number;
 }
@@ -378,6 +378,9 @@ export function apply(s: LedgerState, e: VEvent): void {
       break;
     case "goahead.held":
       if (run?.goahead) run.goahead.held_at = e.at;
+      break;
+    case "goahead.waiting":
+      if (run?.goahead) run.goahead.waiting_on = d.guard;
       break;
     case "inbox.opened":
       s.inbox.set(d.item.id, { ...d.item, opened_at: e.at });

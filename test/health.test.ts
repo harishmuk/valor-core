@@ -7,6 +7,7 @@ import { inbox } from "../src/engine/queries.js";
 import { MemorySecretStore } from "../src/adapters/secrets.js";
 import { smartleadActuator, smartleadConnector, smartleadRow } from "../src/adapters/smartlead.js";
 import { copyWorkspace, setup } from "./helpers.js";
+import { clockConnector } from "../src/engine/sources.js";
 
 /** A workspace whose `health` play is one code step that holds a mailbox, clears another and asks VALOR to warm one up. */
 function healthWorkspace(o: { mode?: string; grant?: boolean; requires?: string } = {}) {
@@ -111,5 +112,18 @@ describe("Smartlead adapter", () => {
     expect(JSON.parse(post.init.body)).toMatchObject({ warmup_enabled: true, total_warmup_per_day: 20 });
     expect(r.pointer).toEqual({ system: "warmup", id: "101" });
     await expect(smartleadActuator(f).act(res, "start_warmup", { mailbox: "nobody@x.com" }, { secrets, root: "/", key: "k2", now: new Date() })).rejects.toThrow(/not connected in Smartlead/);
+  });
+});
+
+describe("clock source", () => {
+  it("gives one row per period, keyed by the period, so a poll starts recurring work once a day", async () => {
+    let t = new Date("2026-12-01T13:05:00Z");
+    const c = clockConnector(() => t);
+    const src = { id: "clock", connector: { type: "clock" }, queries: { daily: { every: "1d" }, hourly: { every: "1h" } } } as any;
+    const ctx = { secrets: new MemorySecretStore(), root: "/" };
+    expect(await c.query(src, "daily", {}, ctx)).toEqual([{ key: "daily:2026-12-01T00:00:00.000Z", period_start: "2026-12-01T00:00:00.000Z", every: "1d" }]);
+    expect((await c.query(src, "hourly", {}, ctx))[0].key).toBe("hourly:2026-12-01T13:00:00.000Z");
+    t = new Date("2026-12-02T00:00:01Z");
+    expect((await c.query(src, "daily", {}, ctx))[0].key).toBe("daily:2026-12-02T00:00:00.000Z");
   });
 });

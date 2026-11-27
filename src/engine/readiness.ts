@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
 import type { Workspace } from "../workspace/load.js";
 import type { Issue } from "../workspace/load.js";
 import type { SecretStore } from "../adapters/secrets.js";
@@ -83,6 +85,9 @@ export async function readiness(ws: Workspace, issues: Issue[], secrets: SecretS
     if (m.kind === "outbox") add("mail", "info", "task mail to agents is written to .valor/outbox for something else to deliver");
     else if (m.credentials) await secretCheck(secrets, m.credentials, "VALOR's mailbox", add);
   }
+  // facts only the owner can give, left as TO CONFIRM markers in the workspace's own files
+  const marked = placeholderFiles(ws.root);
+  if (marked.length) add("values", "todo", `TO CONFIRM markers in ${marked.join(", ")}`);
   if (!out.some((r) => r.area === "secrets")) add("secrets", "ok", `every referenced secret is present in ${(cfg.adapters.secrets as any).kind}`);
   return out;
 }
@@ -93,4 +98,20 @@ async function secretCheck(secrets: SecretStore, ref: string, what: string, add:
   } catch {
     add("secrets", "todo", `${ref} (${what}) is not set`);
   }
+}
+
+function placeholderFiles(root: string): string[] {
+  const out: string[] = [];
+  const skip = new Set([".git", ".valor", "node_modules", "records", "corrections", "deploy", "test", "guards"]);
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    for (const name of readdirSync(dir)) {
+      if (skip.has(name)) continue;
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p, depth + 1);
+      else if (/\.(ya?ml|json|md)$/.test(name) && !/README\.md$/.test(name) && /TO CONFIRM/.test(readFileSync(p, "utf8"))) out.push(relative(root, p));
+    }
+  };
+  walk(root, 0);
+  return out.sort();
 }

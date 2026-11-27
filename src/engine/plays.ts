@@ -160,6 +160,15 @@ async function startStep(eng: Engine, tx: Tx, pr: PlayRun, step: StepDef, extra:
           list: (name: string) => tx.s.lists.get(name) ?? new Set<string>(),
           query: (source: string, query: string, params: Record<string, unknown> = {}) => queryInTx(eng, tx, null, pr.initiator, pr.goal_id, source, query, params),
         });
+        // A code step may change ledger lists (list -> { add, remove }) and ask VALOR to act on company resources
+        // (acts: [{ resource, action, params }]) for actions that need no owner approval, under a grant to the play.
+        for (const [list, ch] of Object.entries((output?.lists ?? {}) as Record<string, { add?: string[]; remove?: string[] }>)) {
+          const have = tx.s.lists.get(list) ?? new Set<string>();
+          for (const v of ch.add ?? []) if (!have.has(String(v).toLowerCase())) eng.emit(tx, "list.appended", { list, value: v, by: `play:${play.id}` }, { playRunId: pr.id });
+          for (const v of ch.remove ?? []) if (have.has(String(v).toLowerCase())) eng.emit(tx, "list.removed", { list, value: v, by: `play:${play.id}` }, { playRunId: pr.id });
+        }
+        const acts = (output?.acts ?? []) as { resource: string; action: string; params?: Record<string, unknown>; key?: string }[];
+        acts.forEach((a, i) => tx.effects.push(() => eng.actForPlay(pr.id, step.id, a.resource, a.action, a.params ?? {}, a.key ?? `${pr.id}:${step.id}:${i}`)));
         patch({ status: "done", output: output ?? null });
       } catch (err: any) {
         patch({ status: "failed", error: err.message });
@@ -223,7 +232,14 @@ async function checkStep(eng: Engine, tx: Tx, pr: PlayRun, step: StepDef, handle
     case "agent": {
       const t = st.task_id ? tx.s.tasks.get(st.task_id) : undefined;
       if (!t) return;
-      if (t.status === "done") patch({ status: "done", output: t.final?.deliverable ?? t.final?.pointer ?? (t.record ? { record: t.record } : null) });
+      if (t.status === "done") {
+        // An approved action's output is the approved draft plus where it landed (output.pointer), so later steps can
+        // follow it up: reply in the same thread, update the same booking.
+        const f = t.final;
+        const d = f?.deliverable;
+        const output = d && typeof d === "object" && !Array.isArray(d) && f?.pointer ? { ...(d as object), pointer: f.pointer } : (d ?? f?.pointer ?? (t.record ? { record: t.record } : null));
+        patch({ status: "done", output });
+      }
       else if (t.status === "failed" || t.status === "cancelled") patch({ status: "failed", error: `task ${t.id} ${t.status}` });
       return;
     }
@@ -365,7 +381,16 @@ export async function ingestEventInto(eng: Engine, tx: Tx, source: string, event
     }
     const matched = conditionsHold(l.filter, event);
     const key = `${String(render(l.dedupe_key, { event }))}`;
-    const ids = { actor: `listener:${l.id}`, goalId: l.action.kind === "start_play" ? l.action.goal : undefined };
+    let origin: { goal_id: string; inputs: Record<string, unknown>; id: string } | undefined;
+    if (matched && l.action.kind === "start_play" && l.action.follows) {
+      const f = l.action.follows;
+      const want = render(f.match, { event }) as Record<string, unknown>;
+      origin = [...tx.s.playRuns.values()]
+        .filter((r) => r.play_id === f.play && Object.entries(want).every(([k, v]) => String(r.inputs[k] ?? "").toLowerCase() === String(v ?? "").toLowerCase()))
+        .at(-1) as any;
+    }
+    const goalFor = l.action.kind === "start_play" ? (origin?.goal_id ?? l.action.goal) : undefined;
+    const ids = { actor: `listener:${l.id}`, goalId: goalFor };
     if (!matched) {
       eng.emit(tx, "listener.event", { listener: l.id, source, matched: false }, ids);
       out.push({ listener: l.id, outcome: "no_match" });
@@ -391,16 +416,21 @@ export async function ingestEventInto(eng: Engine, tx: Tx, source: string, event
       out.push({ listener: l.id, outcome: "appended" });
       continue;
     }
-    const inputs = render(l.action.inputs, { event }) as Record<string, unknown>;
+    if (!goalFor) {
+      eng.emit(tx, "listener.event", { listener: l.id, source, matched: true, dedupe_key: key, unrouted: "no originating run and no goal" }, ids);
+      out.push({ listener: l.id, outcome: "unrouted" });
+      continue;
+    }
+    const inputs = render(l.action.inputs, { event, origin: origin?.inputs ?? {} }) as Record<string, unknown>;
     const pr = startPlayRunIn(eng, tx, {
       play: l.action.play,
-      goal: l.action.goal,
+      goal: goalFor,
       inputs: { ...inputs, event },
       initiator: { kind: "listener", ref: l.id, trust: l.trust },
       preferred_agent: l.route.preferred_agent,
       response_time: { claim_ms: l.response_time.claim !== undefined ? ms(l.response_time.claim) : undefined, done_ms: l.response_time.done !== undefined ? ms(l.response_time.done) : undefined },
     });
-    eng.emit(tx, "listener.event", { listener: l.id, source, matched: true, dedupe_key: key, started: true, play_run_id: pr.id }, ids);
+    eng.emit(tx, "listener.event", { listener: l.id, source, matched: true, dedupe_key: key, started: true, play_run_id: pr.id, ...(origin ? { follows: origin.id } : {}) }, ids);
     await advancePlayRun(eng, tx, pr.id);
     out.push({ listener: l.id, outcome: "started", play_run_id: pr.id });
   }

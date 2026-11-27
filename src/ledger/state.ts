@@ -47,7 +47,7 @@ export interface Task {
   verify_mode: VerifyMode;
   checks: CheckDef[];
   output: OutputDef;
-  approval?: { action: string; idempotency_key: string; paced: boolean };
+  approval?: { action: string; idempotency_key: string; paced: boolean; act?: { resource: string; action: string; params: Record<string, unknown> } };
   risk: "low" | "medium" | "high";
   skills: string[];
   requires_acts_as: string[];
@@ -101,7 +101,7 @@ export interface Run {
   reinvokes: number;
   submissions: Submission[];
   outcome?: "accepted" | "rework" | "rejected" | "timed_out" | "abandoned" | "superseded" | "failed";
-  goahead?: { token: string; key: string; valid_from: string; valid_to: string; issued_at?: string; slot?: string };
+  goahead?: { token: string; key: string; valid_from: string; valid_to: string; issued_at?: string; slot?: string; held_at?: string; waiting_on?: string };
   play_version?: number;
   cost_usd: number;
 }
@@ -112,7 +112,7 @@ export interface Submission {
   summary: string;
   evidence: Evidence[];
   deliverable?: unknown;
-  pointer?: { system: string; id: string; url?: string };
+  pointer?: { system: string; id: string; url?: string; thread_id?: string };
   cost_usd: number;
   time_ms?: number;
   earnings?: { amount: number; currency: string; direction: "in" | "saved" | "spent" }[];
@@ -209,6 +209,8 @@ export interface LedgerState {
   standing: Map<string, StandingApproval>;
   tokens: Map<string, string>; // reply token -> run id
   dedupe: Set<string>;
+  /** "<source>:<row key>" already delivered to listeners by `valor poll` */
+  polled: Set<string>;
   lists: Map<string, Set<string>>;
   /** listener id -> timestamps of runs it started, for rate limits */
   listenerStarts: Map<string, string[]>;
@@ -234,6 +236,7 @@ export function emptyState(): LedgerState {
     standing: new Map(),
     tokens: new Map(),
     dedupe: new Set(),
+    polled: new Set(),
     lists: new Map(),
     listenerStarts: new Map(),
     pacing: new Map(),
@@ -370,6 +373,15 @@ export function apply(s: LedgerState, e: VEvent): void {
     case "goahead.issued":
       if (run?.goahead) run.goahead.issued_at = e.at;
       break;
+    case "source.polled":
+      for (const k of d.keys ?? []) s.polled.add(`${d.source}:${k}`);
+      break;
+    case "goahead.held":
+      if (run?.goahead) run.goahead.held_at = e.at;
+      break;
+    case "goahead.waiting":
+      if (run?.goahead) run.goahead.waiting_on = d.guard;
+      break;
     case "inbox.opened":
       s.inbox.set(d.item.id, { ...d.item, opened_at: e.at });
       break;
@@ -434,6 +446,9 @@ export function apply(s: LedgerState, e: VEvent): void {
       s.lists.set(d.list, l);
       break;
     }
+    case "list.removed":
+      s.lists.get(d.list)?.delete(String(d.value).toLowerCase());
+      break;
     case "record.written":
       s.records.set(`${d.type}/${d.id}`, { type: d.type, id: d.id, version: d.version, path: d.path, task_id: e.task_id! });
       if (task) task.record = { type: d.type, id: d.id, version: d.version };

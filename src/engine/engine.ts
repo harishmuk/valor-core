@@ -12,8 +12,9 @@ import { stringifyFrontMatter } from "../util/frontmatter.js";
 import { DefaultAuthenticator, type Authenticator } from "./auth.js";
 import { PullBinding, type AgentBinding, type WakeContext } from "./bindings.js";
 import { buildPack, type ContextPack } from "./context.js";
-import { decide } from "./permissions.js";
+import { decide, decidePlay } from "./permissions.js";
 import { builtinConnectors, mask, type Connector } from "./sources.js";
+import { builtinActuators, type Actuator, type ActResult } from "./actuators.js";
 import type { SecretStore } from "../adapters/secrets.js";
 import { EnvSecretStore } from "../adapters/secrets.js";
 import type { ObjectStore } from "../adapters/objects.js";
@@ -30,6 +31,7 @@ export interface EngineOptions {
   secrets?: SecretStore;
   objects?: ObjectStore;
   connectors?: Record<string, Connector>;
+  actuators?: Record<string, Actuator>;
   rubric?: CheckEnv["rubric"];
   git?: GitPort;
 }
@@ -98,6 +100,7 @@ export class Engine {
   readonly secrets: SecretStore;
   readonly objects?: ObjectStore;
   readonly connectors: Record<string, Connector>;
+  readonly actuators: Record<string, Actuator>;
   readonly rubric?: CheckEnv["rubric"];
   readonly git: GitPort;
   private bindings: Record<string, AgentBinding>;
@@ -112,6 +115,7 @@ export class Engine {
     this.secrets = o.secrets ?? new EnvSecretStore();
     this.objects = o.objects;
     this.connectors = { ...builtinConnectors, ...(o.connectors ?? {}) };
+    this.actuators = { ...builtinActuators, ...(o.actuators ?? {}) };
     this.rubric = o.rubric;
     this.git = o.git ?? new NoGit();
     this.bindings = o.bindings ?? {};
@@ -480,6 +484,94 @@ export class Engine {
       this.emit(tx, "source.queried", { source: sourceId, query, params, rows: rows.length, cost_usd: cost }, { task, actor: agentId ? `agent:${agentId}` : "valor", goalId });
     });
     return rows;
+  }
+
+  /**
+   * Acts on a company resource with the credential in VALOR's vault. `agentId` null is VALOR itself, carrying out an
+   * owner-approved action (approval.act); an agent needs an act grant on resource:<id>#<action> and, for actions that
+   * need an owner approval, a go-ahead on this task, whose idempotency key is used. Each key acts once: a repeat
+   * returns the first result. Rehearsal mode never acts. Every attempt is in the ledger.
+   */
+  async act(agentId: string | null, taskId: string, resourceId: string, action: string, params: Record<string, unknown>, opts: { key?: string } = {}): Promise<ActResult & { key: string; repeated?: boolean }> {
+    const s = await this.state();
+    const task = s.tasks.get(taskId);
+    if (!task) throw new ContractError(`unknown task ${taskId}`, "not_found");
+    const res = this.ws.resources.get(resourceId);
+    if (!res || !res.actions[action]) throw new ContractError(`unknown resource action ${resourceId}.${action}`, "not_found");
+    const refuse = async (reason: string, code: "forbidden" | "conflict" = "forbidden") => {
+      await this.tx((tx) => {
+        this.emit(tx, "resource.refused", { resource: resourceId, action, agent: agentId, reason }, { task, actor: agentId ? `agent:${agentId}` : "valor" });
+      });
+      throw new ContractError(reason, code);
+    };
+    if (res.status !== "active") return refuse(`resource ${resourceId} is paused`);
+    if (this.ws.config.mode === "rehearsal") return refuse("workspace is in rehearsal mode: nothing acts");
+    let key = opts.key;
+    if (agentId) {
+      const { run } = this.currentRun(s, agentId, taskId);
+      const d = decide(this.ws.grants, agentId, task.initiator, `resource:${resourceId}#${action}`, "act", task.goal_id, this.now());
+      if (!d.allowed) return refuse(d.reason);
+      if (res.actions[action].requires === "owner_approval") {
+        if (!run.goahead?.issued_at || run.phase !== "act") return refuse(`${resourceId}.${action} needs the owner's approval and a go-ahead on ${taskId}`);
+        key = run.goahead.key;
+      }
+    }
+    key ??= `${taskId}:${resourceId}:${action}`;
+    const prior = s.events.find((e) => e.kind === "resource.acted" && e.data.key === key);
+    if (prior) return { ...(prior.data.result as ActResult), key, repeated: true };
+    const act = this.actuators[String(res.actuator.type)];
+    if (!act) return refuse(`no actuator for type ${res.actuator.type}`);
+    const result = await act.act(res, action, params, { secrets: this.secrets, root: this.ws.root, key, now: this.now() });
+    const at = this.now().toISOString();
+    result.evidence = result.evidence.map((e) => ({ ...e, idempotency_key: key, acted_at: at }));
+    await this.tx((tx) => {
+      this.emit(tx, "resource.acted", { resource: resourceId, action, agent: agentId, key, params_sha256: sha256(Buffer.from(JSON.stringify(params))), result }, { task, actor: agentId ? `agent:${agentId}` : "valor" });
+    });
+    return { ...result, key };
+  }
+
+  /**
+   * VALOR acts for a play's code step (start a mailbox's warmup, pause a sequence): only actions marked
+   * `requires: grant`, only with an act grant to `play:<id>`, never in rehearsal, each key once. A refusal or failure
+   * is recorded and raised to the owner as an alert; it never fails the play run.
+   */
+  async actForPlay(playRunId: string, stepId: string, resourceId: string, action: string, params: Record<string, unknown>, key: string): Promise<void> {
+    const s = await this.state();
+    const pr = s.playRuns.get(playRunId);
+    if (!pr) return;
+    const note = (kind: "resource.refused" | "resource.failed", reason: string, alert: boolean) =>
+      this.tx((tx) => {
+        this.emit(tx, kind, { resource: resourceId, action, agent: null, play: pr.play_id, step: stepId, key, reason }, { playRunId });
+        if (alert) this.openInbox(tx, { kind: "alert", goal_id: pr.goal_id, play_run_id: playRunId, step_id: stepId, ask: `VALOR could not ${action} through ${resourceId} for ${pr.play_id}: ${reason}`, priority: 2 }, { playRunId });
+      });
+    const res = this.ws.resources.get(resourceId);
+    if (!res || !res.actions[action]) return note("resource.refused", `unknown resource action ${resourceId}.${action}`, true);
+    if (res.actions[action].requires !== "grant") return note("resource.refused", `${resourceId}.${action} needs the owner's approval, so a code step cannot ask for it`, true);
+    if (res.status !== "active") return note("resource.refused", `resource ${resourceId} is paused`, false);
+    if (this.ws.config.mode === "rehearsal") return note("resource.refused", "workspace is in rehearsal mode: nothing acts", false);
+    const d = decidePlay(this.ws.grants, pr.play_id, `resource:${resourceId}#${action}`, pr.goal_id, this.now());
+    if (!d.allowed) return note("resource.refused", d.reason, true);
+    if (s.events.some((e) => e.kind === "resource.acted" && e.data.key === key)) return;
+    const act = this.actuators[String(res.actuator.type)];
+    if (!act) return note("resource.refused", `no actuator for type ${res.actuator.type}`, true);
+    try {
+      const result = await act.act(res, action, params, { secrets: this.secrets, root: this.ws.root, key, now: this.now() });
+      await this.tx((tx) => {
+        this.emit(tx, "resource.acted", { resource: resourceId, action, agent: null, play: pr.play_id, step: stepId, key, params_sha256: sha256(Buffer.from(JSON.stringify(params))), result }, { playRunId });
+      });
+    } catch (err: any) {
+      await note("resource.failed", String(err?.message ?? err), true);
+    }
+  }
+
+  /** VALOR hands in the result of an action it performed itself, so the act-phase checks verify it like any other. */
+  async submitAsValor(taskId: string, sub: Omit<Submission, "at" | "phase">) {
+    return this.tx((tx) => {
+      const task = tx.s.tasks.get(taskId);
+      const run = task?.current_run ? tx.s.runs.get(task.current_run) : undefined;
+      if (!task || !run) throw new ContractError(`no current run on ${taskId}`, "conflict");
+      this.emit(tx, "run.submitted", { submission: { ...sub, phase: run.phase, at: tx.now.toISOString() } }, { task, run, actor: "valor" });
+    });
   }
 
   /** Searches the knowledge an agent may read for this task (the context pack's sections). */

@@ -1,0 +1,5 @@
+# What tick.sh reads before each tick. One per line:
+#   poll <source> <query>        new rows go to the source's listeners, each once
+#   email-in <source> <query>    agent replies in VALOR's own mailbox, each once
+# poll mailbox recent
+# email-in valor-mail inbox

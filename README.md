@@ -32,9 +32,10 @@ The ledger is an append-only event log. State is the log replayed, so every task
 | **Task** | One unit of agent work inside a play run (or ad hoc). |
 | **Skill** | `skills/<id>/SKILL.md`, the plain industry standard: how to do a task. |
 | **Playbook** | A folder of plays and skills. `playbook.yaml` can `extend` another; the nearest layer wins, and `override: true` merges a play over the one below it. |
-| **Agents** | `agents/<id>.yaml`: how VALOR reaches them (email, MCP, fixture), what they may act as, limits. Agents own their tools; VALOR never acts for them. |
+| **Agents** | `agents/<id>.yaml`: how VALOR reaches them (email, MCP, fixture), what they may act as, limits. Agents bring their own tools; company accounts they need come from VALOR as resources. |
+| **Resources** | `resources/<id>.yaml`: a company account VALOR holds in its vault (a mailbox, a calendar, a CRM) and the actions it allows. The credential stays in the secret store. VALOR performs an owner-approved action itself (`approval.act`), or an agent asks through `act` under a grant that names the resource and action. Rehearsal never acts. |
 | **Sources** | Read-only data VALOR fetches for agents through read-only tokens, with masked fields and budgets. |
-| **Grants** | `grants.yaml`: default deny. Access is what both the agent and the initiator of the work allow. |
+| **Grants** | `grants.yaml`: default deny. Access is what both the agent and the initiator of the work allow. `act` on `resource:<id>#<action>` lends a company resource; read grants never imply it. |
 | **Listeners** | Code-only filters on inbound events (no model). They start play runs or append to lists, with dedupe and rate limits. Outside content runs at low trust. |
 | **Guards** | Workspace-wide rules checked at the moment an action is released (block, pause the play, alert). |
 | **Corrections** | `corrections/*.yaml`: schema-checked, append-only, authenticated. Approve, rework, reject, answer, cancel, note, withdraw, including standing approvals and batch approvals with exceptions. |
@@ -51,16 +52,22 @@ An agent step with `approval:` runs in two phases. The agent drafts; the owner a
 
 ```sh
 npm install && npm run build
-npx valor init my-workspace && cd my-workspace
+npx valor init my-workspace --owner me --playbooks ../valor-playbooks/outbound-email --deploy gcp && cd my-workspace
 npx valor validate
+npx valor doctor                   # what stands between this workspace and going live
 npx valor goal new hiring --title "Hire a designer" --owner me --done-when "Offer accepted"
 npx valor play run <play> --goal hiring --inputs '{"role":"designer"}'
 npx valor tick --every 60          # or a cron / Cloud Scheduler job running `valor tick`
 npx valor inbox
 npx valor approve <id>             # or rework / reject / answer / cancel / note
 npx valor trace <task id>
+npx valor poll mailbox recent      # pull new rows from a source; each reaches the listeners once
 npx valor mcp                      # owner tools over MCP; `valor mcp --agent <id>` for the agent contract
 ```
+
+A new workspace starts in **rehearsal**: every play runs for real up to the go-ahead (agents draft, checks and guards
+run, the owner approves), and no go-ahead is released, so nothing acts in the world. Going live is one reviewed line
+in `valor.yaml` (`mode: live`) once `valor doctor` shows nothing left to do.
 
 `valor --help` lists every command.
 
@@ -69,15 +76,40 @@ npx valor mcp                      # owner tools over MCP; `valor mcp --agent <i
 | Port | In core | Deployment adapters (separate) |
 |---|---|---|
 | Event store | memory, JSONL file (locked), Postgres (append-only trigger) | |
-| Secrets | env, memory | Google Secret Manager |
-| Objects | local folder | GCS |
+| Secrets | env, memory, file (one machine, owner-only), Google Secret Manager; file and Secret Manager are writable by `valor mailbox add` / `valor secret set` | |
+| Objects | local folder, GCS | |
 | Git | git CLI, none | |
-| Mail transport | memory, outbox folder | Gmail |
+| Mail transport | memory, outbox folder, Gmail (agent addresses only) | |
+| Actuators (company resources) | fixture (records to a file), mailbox (SMTP send, filed in Sent over IMAP), Smartlead warmup, Gmail API send | Calendar, CRM, ... |
 | Agent bindings | pull (MCP / API), email, fixture | |
-| Connectors | fixture, HTTP JSON | Drive, CRM, ... |
+| Connectors | fixture, JSON file, HTTP JSON, mailbox (IMAP, read-only), Gmail API (read-only), DNS (SPF, DKIM, DMARC, MX), Smartlead mailbox health | Drive, CRM, ... |
 | Approval identity | git signature, local CLI (opt in), chat (via a verifier port) | |
 
-The Google stack is the default reference deployment, and each piece is swappable.
+The Google stack is the default reference deployment, and each piece is swappable. The Google adapters speak the
+public REST APIs with `fetch`, so the core takes no Google SDK. A deployment profile (`VALOR_PROFILE=gcp` reads
+`valor.gcp.yaml`) swaps adapters and the mailbox only; mode, owners and playbooks stay in `valor.yaml`.
+[deploy/gcp](deploy/gcp/README.md) is the reference deployment: Cloud Scheduler runs a Cloud Run job that clones the
+workspace, polls its sources, runs `valor tick` and pushes the records VALOR wrote. Its setup script prints every
+command and changes nothing until it is run with `--apply`.
+
+## Mailboxes
+
+Every mailbox connects the same way, whoever hosts it: IMAP to read, SMTP to send, one password per mailbox in
+VALOR's vault, and a provider preset for hosts and folders (`google`, `namecheap-private-email`, `zoho`, `fastmail`,
+or `custom` with hosts). For Google that password is an app password; Google refuses the account password over
+IMAP/SMTP.
+
+```sh
+valor mailbox add alex@example.com --provider namecheap-private-email --lane alex --name "Alex Rivera"
+# asks for the password (hidden, or piped on stdin), stores it as secret://mailbox-alex, writes
+# resources/mailbox-alex.yaml, adds the mailbox to sources/mailbox.yaml, then logs in to check it. Sends nothing.
+valor mailbox test mailbox-alex
+```
+
+Passwords are the one exception to "tokens, not passwords": many providers offer nothing else, and one way for every
+mailbox is worth more. They live only in the secret store, are read only by VALOR's adapters, and are never shown to
+an agent. Never paste one into a chat. VALOR sends each approved email once: its Message-ID comes from the go-ahead's
+key, VALOR looks for it in Sent before sending, and files the message in Sent when the provider does not.
 
 ## Layout
 

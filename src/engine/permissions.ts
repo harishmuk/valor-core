@@ -1,8 +1,8 @@
 import type { GrantDef } from "../workspace/schema.js";
 import type { Initiator } from "../ledger/state.js";
 
-const RANK: Record<GrantDef["role"], number> = { none: 0, query: 1, reader: 2, proposer: 3 };
-export type Need = "query" | "reader" | "proposer";
+const RANK: Record<GrantDef["role"], number> = { none: 0, query: 1, reader: 2, proposer: 3, act: 4 };
+export type Need = "query" | "reader" | "proposer" | "act";
 
 export interface Decision {
   allowed: boolean;
@@ -20,6 +20,8 @@ function covers(grant: GrantDef, resource: string): boolean {
 function find(grants: GrantDef[], principal: string, resource: string, need: Need, goalId: string | undefined, now: Date): GrantDef | undefined {
   const matching = grants.filter(
     (g) =>
+      // act is its own kind of access: it is granted only on resources, and a read grant never implies it
+      (need === "act" ? g.role === "act" || g.role === "none" : g.role !== "act") &&
       g.principal === principal &&
       covers(g, resource) &&
       (!g.conditions.goals || (goalId !== undefined && g.conditions.goals.includes(goalId))) &&
@@ -55,4 +57,13 @@ export function decide(
     if (g) return { allowed: true, agent_grant: agentGrant?.id, initiator_grant: g.id, reason: `initiator trust ${initiator.trust}` };
   }
   return { allowed: false, agent_grant: agentGrant?.id, reason: `work started by ${initiator.kind} with ${initiator.trust} trust may not read ${resource}` };
+}
+
+/**
+ * May a play's own code step have VALOR act on a resource? Only with an explicit act grant to `play:<id>`
+ * (never through an agent or initiator grant), and only for actions that do not need the owner's approval.
+ */
+export function decidePlay(grants: GrantDef[], playId: string, resource: string, goalId: string | undefined, now: Date): Decision {
+  const g = find(grants, `play:${playId}`, resource, "act", goalId, now);
+  return g ? { allowed: true, reason: `play ${playId} has act grant ${g.id}` } : { allowed: false, reason: `play ${playId} has no act grant on ${resource}` };
 }

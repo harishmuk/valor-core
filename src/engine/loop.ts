@@ -432,9 +432,12 @@ function scheduleGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
   let day: string | undefined;
   const pacing = play?.front.pacing;
   if (t.approval?.paced && pacing) {
-    pacingKey = `${play!.id}:${render(pacing.key, { inputs: t.inputs, task: t })}`;
+    const k = String(render(pacing.key, { inputs: t.inputs, task: t }));
+    pacingKey = pacing.scope === "workspace" ? k : `${play!.id}:${k}`;
     const tz = String(render(pacing.tz, { inputs: t.inputs, task: t }) || "UTC");
-    const slot = nextSlot(pacing, tz, tx.now, (d) => tx.s.pacing.get(pacingKey!)?.get(d) ?? 0);
+    const rawCap = pacing.daily_cap === undefined ? undefined : Number(render(pacing.daily_cap, { inputs: t.inputs, task: t }));
+    const cap = rawCap !== undefined && Number.isFinite(rawCap) && rawCap > 0 ? rawCap : undefined;
+    const slot = nextSlot({ ...pacing, daily_cap: cap }, tz, tx.now, (d) => tx.s.pacing.get(pacingKey!)?.get(d) ?? 0);
     if (!slot) {
       eng.openInbox(tx, { kind: "alert", goal_id: t.goal_id, task_id: t.id, ask: `No pacing slot in the next 120 days for "${t.title}"`, priority: t.priority }, { task: t });
       return;
@@ -448,6 +451,9 @@ function scheduleGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
 
 async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
   const ga = run.goahead!;
+  const rehearsal = eng.ws.config.mode === "rehearsal";
+  // Rehearsal: held once, after its guards passed; it stays held (no slot churn) until the workspace goes live.
+  if (rehearsal && ga.held_at) return;
   if (tx.now > new Date(ga.valid_to)) {
     // slot passed (VALOR was down): take a new one
     eng.emit(tx, "goahead.expired", { key: ga.key }, { task: t, run });
@@ -468,6 +474,11 @@ async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
     list: (n) => tx.s.lists.get(n) ?? new Set(),
     issued_today: issuedToday,
   });
+  if (!res.ok && res.on_trip === "hold") {
+    // a condition that will pass on its own (a mailbox warming up): wait without alerting each tick
+    if (run.goahead?.waiting_on !== res.guard) eng.emit(tx, "goahead.waiting", { guard: res.guard, reason: res.reason }, { task: t, run });
+    return;
+  }
   if (!res.ok) {
     eng.emit(tx, "goahead.blocked", { guard: res.guard, reason: res.reason, on_trip: res.on_trip }, { task: t, run });
     eng.openInbox(tx, { kind: "alert", goal_id: t.goal_id, task_id: t.id, ask: `Guard ${res.guard} ${res.on_trip === "alert" ? "flagged" : "blocked"} "${t.title}": ${res.reason}`, priority: t.priority + 2 }, { task: t, run });
@@ -476,10 +487,35 @@ async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
       return;
     }
   }
+  if (rehearsal) {
+    eng.emit(tx, "goahead.held", { key: ga.key, action: t.approval?.action, reason: "workspace is in rehearsal mode" }, { task: t, run });
+    return;
+  }
   const leaseMs = tx.s.timing.get(run.agent)?.lease_ms ?? t.expected_ms ?? eng.policy().lease;
   eng.emit(tx, "goahead.issued", { key: ga.key, action: t.approval?.action }, { task: t, run });
   eng.emit(tx, "run.phase", { phase: "act", lease_until: new Date(tx.now.getTime() + leaseMs).toISOString() }, { task: t, run });
   eng.emit(tx, "task.status", { status: "claimed", reason: "go-ahead issued" }, { task: t, run });
+  const plan = t.approval?.act;
+  if (plan) {
+    // VALOR carries out the approved action itself, with the company's credential from its vault. The agent drafted;
+    // it never holds the mailbox (or calendar, or account). The act-phase checks then verify it like any submission.
+    const rc = { inputs: t.inputs, task: t, draft: findDraft(tx.s, t) };
+    const resource = String(render(plan.resource, rc));
+    const params = render(plan.params, rc) as Record<string, unknown>;
+    tx.effects.push(async () => {
+      try {
+        const r = await eng.act(null, t.id, resource, plan.action, params, { key: ga.key });
+        await eng.submitAsValor(t.id, { summary: `VALOR performed ${resource}.${plan.action} after the owner's approval.`, evidence: r.evidence, pointer: r.pointer, cost_usd: 0 });
+      } catch (err: any) {
+        await eng.tx((tx2) => {
+          const task = tx2.s.tasks.get(t.id)!;
+          eng.emit(tx2, "resource.failed", { resource, action: plan.action, key: ga.key, error: String(err?.message ?? err) }, { task });
+          eng.openInbox(tx2, { kind: "alert", goal_id: t.goal_id, task_id: t.id, ask: `VALOR could not ${plan.action} through ${resource} for "${t.title}": ${err?.message ?? err}`, priority: t.priority + 2 }, { task });
+        });
+      }
+    });
+    return;
+  }
   const ctx = eng.wakeContext(tx.s, t, tx.s.runs.get(run.id)!);
   const payload = { token: ga.token, key: ga.key, valid_to: ga.valid_to, action: t.approval?.action ?? "" };
   tx.effects.push(() => eng.binding(run.agent).goAhead(ctx, payload));

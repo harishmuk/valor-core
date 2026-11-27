@@ -44,7 +44,7 @@ export function nextSlot(p: PacingDef, tz: string, now: Date, used: (day: string
   let day = localDay(now, tz);
   for (let i = 0; i < maxDays; i++, day = addDays(day, 1)) {
     if (p.freeze.some((f) => day >= f.from && day <= f.to)) continue;
-    if (p.daily_cap !== undefined && used(day) >= p.daily_cap) continue;
+    if (typeof p.daily_cap === "number" && used(day) >= p.daily_cap) continue;
     const dow = new Date(day + "T12:00:00Z").getUTCDay();
     const windows = p.windows.length ? p.windows.filter((w) => w.days.includes(dow)) : [{ from: "00:00", to: "24:00" }];
     for (const w of windows.sort((a, b) => a.from.localeCompare(b.from))) {

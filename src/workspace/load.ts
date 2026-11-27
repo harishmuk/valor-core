@@ -8,6 +8,7 @@ import {
   GoalFront,
   GrantDef,
   GuardFront,
+  ResourceDef,
   ListenerDef,
   PlayFront,
   SkillFront,
@@ -64,6 +65,7 @@ export interface Workspace {
   agents: Map<string, AgentDef>;
   sources: Map<string, SourceDef>;
   listeners: Map<string, ListenerDef>;
+  resources: Map<string, ResourceDef>;
   grants: GrantDef[];
   globalContext: string;
 }
@@ -151,7 +153,21 @@ export function loadWorkspace(rootIn: string, opts: { strict?: boolean } = {}): 
   const issues: Issue[] = [];
   const cfgFile = join(root, "valor.yaml");
   if (!existsSync(cfgFile)) throw new WorkspaceError([{ file: cfgFile, message: "not a VALOR workspace (valor.yaml missing)" }]);
-  const config = parse(WorkspaceConfig, YAML.parse(read(cfgFile)) ?? {}, cfgFile, issues);
+  const raw = YAML.parse(read(cfgFile)) ?? {};
+  // A deployment profile (VALOR_PROFILE=gcp reads valor.gcp.yaml) swaps adapters and the mailbox, and nothing else:
+  // mode, owners, auth and playbooks stay in valor.yaml, so going live is one reviewed change in one place.
+  const profile = process.env.VALOR_PROFILE;
+  if (profile) {
+    const pf = join(root, `valor.${profile}.yaml`);
+    if (!existsSync(pf)) issues.push({ file: pf, message: `VALOR_PROFILE=${profile} but this file is missing` });
+    else {
+      const over = YAML.parse(read(pf)) ?? {};
+      for (const k of Object.keys(over)) if (!["adapters", "mailbox"].includes(k)) issues.push({ file: pf, message: `a profile may only set adapters and mailbox, not ${k}` });
+      if (over.adapters) raw.adapters = { ...(raw.adapters ?? {}), ...over.adapters };
+      if (over.mailbox) raw.mailbox = over.mailbox;
+    }
+  }
+  const config = parse(WorkspaceConfig, raw, cfgFile, issues);
   if (!config) throw new WorkspaceError(issues);
   const layers = resolveLayers(root, config, issues);
 
@@ -224,6 +240,7 @@ export function loadWorkspace(rootIn: string, opts: { strict?: boolean } = {}): 
   const agents = yamlDir("agents", AgentDef);
   const sources = yamlDir("sources", SourceDef);
   const listeners = yamlDir("listeners", ListenerDef);
+  const resources = yamlDir("resources", ResourceDef);
   const grantsFile = join(root, "grants.yaml");
   const grants: GrantDef[] = [];
   if (existsSync(grantsFile)) {
@@ -246,6 +263,7 @@ export function loadWorkspace(rootIn: string, opts: { strict?: boolean } = {}): 
     agents,
     sources,
     listeners,
+    resources,
     grants,
     globalContext: existsSync(globalCtx) ? read(globalCtx) : "",
   };
@@ -283,10 +301,27 @@ function crossCheck(ws: Workspace, issues: Issue[]) {
   }
   for (const g of ws.goals.values())
     for (const p of g.front.plays) if (!ws.plays.has(p)) issues.push({ file: join(g.dir, "GOAL.md"), message: `goal allows unknown play "${p}"` });
+  for (const g of ws.grants)
+    if (g.resource.startsWith("resource:")) {
+      const [id, action] = g.resource.slice(9).split("#");
+      const r = ws.resources.get(id);
+      if (!r) issues.push({ file: "grants.yaml", message: `grant ${g.id} names unknown resource "${id}"` });
+      else if (action && !r.actions[action]) issues.push({ file: "grants.yaml", message: `grant ${g.id} names unknown action "${action}" on ${id}` });
+    }
+  for (const p of ws.plays.values())
+    for (const st of p.front.steps) {
+      const a = st.kind === "agent" ? st.approval?.act : undefined;
+      if (!a || a.resource.includes("{{")) continue;
+      const r = ws.resources.get(a.resource);
+      if (!r) issues.push({ file: join(p.dir, "PLAY.md"), message: `step ${st.id} acts through unknown resource "${a.resource}"` });
+      else if (!r.actions[a.action]) issues.push({ file: join(p.dir, "PLAY.md"), message: `step ${st.id}: resource ${a.resource} has no action ${a.action}` });
+    }
   for (const l of ws.listeners.values()) {
     if (l.action.kind === "start_play") {
       if (!ws.plays.has(l.action.play)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown play "${l.action.play}"` });
-      if (!ws.goals.has(l.action.goal)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown goal "${l.action.goal}"` });
+      if (l.action.goal && !ws.goals.has(l.action.goal)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown goal "${l.action.goal}"` });
+      if (!l.action.goal && !l.action.follows) issues.push({ file: `listeners/${l.id}.yaml`, message: "start_play needs a goal, or follows to join the work the event follows up" });
+      if (l.action.follows && !ws.plays.has(l.action.follows.play)) issues.push({ file: `listeners/${l.id}.yaml`, message: `follows unknown play "${l.action.follows.play}"` });
     }
   }
 }

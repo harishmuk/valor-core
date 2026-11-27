@@ -104,7 +104,10 @@ export type ChildrenStepDef = z.infer<typeof ChildrenStep>;
 
 export const PacingDef = z.object({
   key: z.string().default("default"),
-  daily_cap: z.number().int().positive().optional(),
+  /** play: the cap counts this play's go-aheads only; workspace: every play using the same key shares it (one mailbox, many plays and goals) */
+  scope: z.enum(["play", "workspace"]).default("play"),
+  /** a number, or a template such as "{{inputs.sender_daily_cap}}" so each sending lane carries its own cap */
+  daily_cap: z.union([z.number().int().positive(), z.string()]).optional(),
   windows: z
     .array(z.object({ days: z.array(z.number().int().min(0).max(6)).default([1, 2, 3, 4, 5]), from: z.string(), to: z.string() }))
     .default([]),
@@ -206,7 +209,19 @@ export const ListenerDef = z.object({
   filter: ConditionSet.default({ all: [], any: [] }),
   dedupe_key: z.string(),
   action: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("start_play"), play: z.string(), goal: z.string(), inputs: z.record(z.string(), z.unknown()).default({}) }),
+    z.object({
+      kind: z.literal("start_play"),
+      play: z.string(),
+      /** the goal to start under; with `follows`, only the fallback when no originating run is found */
+      goal: z.string().optional(),
+      /**
+       * A follow-up event (a reply, a bounce) joins the work it follows: the newest run of `play` whose inputs match
+       * gives the goal, and its inputs are available to templates as {{origin.<field>}}. With no match and no `goal`,
+       * the event is recorded and nothing starts.
+       */
+      follows: z.object({ play: z.string(), match: z.record(z.string(), z.string()) }).optional(),
+      inputs: z.record(z.string(), z.unknown()).default({}),
+    }),
     z.object({ kind: z.literal("append_list"), list: z.string(), value: z.string() }),
   ]),
   route: z.object({ preferred_agent: z.string().optional() }).default({}),

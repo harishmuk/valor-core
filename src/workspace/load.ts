@@ -300,7 +300,9 @@ function crossCheck(ws: Workspace, issues: Issue[]) {
   for (const l of ws.listeners.values()) {
     if (l.action.kind === "start_play") {
       if (!ws.plays.has(l.action.play)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown play "${l.action.play}"` });
-      if (!ws.goals.has(l.action.goal)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown goal "${l.action.goal}"` });
+      if (l.action.goal && !ws.goals.has(l.action.goal)) issues.push({ file: `listeners/${l.id}.yaml`, message: `unknown goal "${l.action.goal}"` });
+      if (!l.action.goal && !l.action.follows) issues.push({ file: `listeners/${l.id}.yaml`, message: "start_play needs a goal, or follows to join the work the event follows up" });
+      if (l.action.follows && !ws.plays.has(l.action.follows.play)) issues.push({ file: `listeners/${l.id}.yaml`, message: `follows unknown play "${l.action.follows.play}"` });
     }
   }
 }

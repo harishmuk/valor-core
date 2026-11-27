@@ -365,7 +365,16 @@ export async function ingestEventInto(eng: Engine, tx: Tx, source: string, event
     }
     const matched = conditionsHold(l.filter, event);
     const key = `${String(render(l.dedupe_key, { event }))}`;
-    const ids = { actor: `listener:${l.id}`, goalId: l.action.kind === "start_play" ? l.action.goal : undefined };
+    let origin: { goal_id: string; inputs: Record<string, unknown>; id: string } | undefined;
+    if (matched && l.action.kind === "start_play" && l.action.follows) {
+      const f = l.action.follows;
+      const want = render(f.match, { event }) as Record<string, unknown>;
+      origin = [...tx.s.playRuns.values()]
+        .filter((r) => r.play_id === f.play && Object.entries(want).every(([k, v]) => String(r.inputs[k] ?? "").toLowerCase() === String(v ?? "").toLowerCase()))
+        .at(-1) as any;
+    }
+    const goalFor = l.action.kind === "start_play" ? (origin?.goal_id ?? l.action.goal) : undefined;
+    const ids = { actor: `listener:${l.id}`, goalId: goalFor };
     if (!matched) {
       eng.emit(tx, "listener.event", { listener: l.id, source, matched: false }, ids);
       out.push({ listener: l.id, outcome: "no_match" });
@@ -391,16 +400,21 @@ export async function ingestEventInto(eng: Engine, tx: Tx, source: string, event
       out.push({ listener: l.id, outcome: "appended" });
       continue;
     }
-    const inputs = render(l.action.inputs, { event }) as Record<string, unknown>;
+    if (!goalFor) {
+      eng.emit(tx, "listener.event", { listener: l.id, source, matched: true, dedupe_key: key, unrouted: "no originating run and no goal" }, ids);
+      out.push({ listener: l.id, outcome: "unrouted" });
+      continue;
+    }
+    const inputs = render(l.action.inputs, { event, origin: origin?.inputs ?? {} }) as Record<string, unknown>;
     const pr = startPlayRunIn(eng, tx, {
       play: l.action.play,
-      goal: l.action.goal,
+      goal: goalFor,
       inputs: { ...inputs, event },
       initiator: { kind: "listener", ref: l.id, trust: l.trust },
       preferred_agent: l.route.preferred_agent,
       response_time: { claim_ms: l.response_time.claim !== undefined ? ms(l.response_time.claim) : undefined, done_ms: l.response_time.done !== undefined ? ms(l.response_time.done) : undefined },
     });
-    eng.emit(tx, "listener.event", { listener: l.id, source, matched: true, dedupe_key: key, started: true, play_run_id: pr.id }, ids);
+    eng.emit(tx, "listener.event", { listener: l.id, source, matched: true, dedupe_key: key, started: true, play_run_id: pr.id, ...(origin ? { follows: origin.id } : {}) }, ids);
     await advancePlayRun(eng, tx, pr.id);
     out.push({ listener: l.id, outcome: "started", play_run_id: pr.id });
   }

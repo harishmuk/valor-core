@@ -432,9 +432,12 @@ function scheduleGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
   let day: string | undefined;
   const pacing = play?.front.pacing;
   if (t.approval?.paced && pacing) {
-    pacingKey = `${play!.id}:${render(pacing.key, { inputs: t.inputs, task: t })}`;
+    const k = String(render(pacing.key, { inputs: t.inputs, task: t }));
+    pacingKey = pacing.scope === "workspace" ? k : `${play!.id}:${k}`;
     const tz = String(render(pacing.tz, { inputs: t.inputs, task: t }) || "UTC");
-    const slot = nextSlot(pacing, tz, tx.now, (d) => tx.s.pacing.get(pacingKey!)?.get(d) ?? 0);
+    const rawCap = pacing.daily_cap === undefined ? undefined : Number(render(pacing.daily_cap, { inputs: t.inputs, task: t }));
+    const cap = rawCap !== undefined && Number.isFinite(rawCap) && rawCap > 0 ? rawCap : undefined;
+    const slot = nextSlot({ ...pacing, daily_cap: cap }, tz, tx.now, (d) => tx.s.pacing.get(pacingKey!)?.get(d) ?? 0);
     if (!slot) {
       eng.openInbox(tx, { kind: "alert", goal_id: t.goal_id, task_id: t.id, ask: `No pacing slot in the next 120 days for "${t.title}"`, priority: t.priority }, { task: t });
       return;

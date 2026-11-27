@@ -221,4 +221,26 @@ describe("Google adapters", () => {
     expect((calls[1].init!.headers as any).authorization).toBe("Bearer ro-token");
     expect(calls.every((c) => !c.init?.method || c.init.method === "GET" || c.url.includes("oauth2"))).toBe(true);
   });
+
+  it("one mailbox source can read several sending lanes, each with its own read-only grant", async () => {
+    const seen: string[] = [];
+    const { f } = fakeFetch([
+      [/oauth2\.googleapis\.com\/token/, (c) => {
+        const rt = new URLSearchParams(String(c.init!.body)).get("refresh_token")!;
+        return { json: { access_token: `tok-${rt}`, expires_in: 3600 } };
+      }],
+      [/messages\?maxResults/, (c) => {
+        const who = String((c.init!.headers as any).authorization).endsWith("r1") ? "m1" : "m2";
+        seen.push(who);
+        return { json: { messages: [{ id: who }] } };
+      }],
+      [/messages\/m1\?/, () => ({ json: msg("m1", { From: "a@lane1.test", To: "dana@harbor.test", Subject: "Hi" }, "Hello") })],
+      [/messages\/m2\?/, () => ({ json: msg("m2", { From: "b@lane2.test", To: "lee@bright.test", Subject: "Hi" }, "Hello") })],
+    ]);
+    const source: any = { id: "mailbox", connector: { type: "gmail", mailboxes: [{ mailbox: "A@lane1.test", credentials: "secret://a" }, { mailbox: "b@lane2.test", credentials: "secret://b" }] }, queries: { recent: { params: [], q: "newer_than:2d" } } };
+    const secrets = new MemorySecretStore({ a: JSON.stringify({ client_id: "c", client_secret: "s", refresh_token: "r1" }), b: JSON.stringify({ client_id: "c", client_secret: "s", refresh_token: "r2" }) });
+    const rows = await gmailConnector(f).query(source, "recent", {}, { secrets, root: "." });
+    expect(seen).toEqual(["m1", "m2"]);
+    expect(rows.map((r) => [r.mailbox, r.kind])).toEqual([["a@lane1.test", "sent"], ["b@lane2.test", "sent"]]);
+  });
 });

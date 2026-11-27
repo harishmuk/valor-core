@@ -194,6 +194,8 @@ export function gmailRow(msg: any, mailbox: string): Record<string, unknown> {
 
 /**
  * connector: { type: gmail, mailbox: you@domain, user?: me }
+ *        or: { type: gmail, mailboxes: [{ mailbox: a@d1, credentials: secret://a-ro }, { mailbox: b@d2, credentials: secret://b-ro }] }
+ *            several mailboxes (sending lanes) read as one source; each row carries `mailbox`, newest first
  * queries:   { sent: { params: [to], q: "in:sent to:{to}" }, replies: { params: [from], q: "from:{from} -in:sent" } }
  * credentials: secret://<name> holding a read-only (gmail.readonly) OAuth grant. Only reads are ever sent.
  */
@@ -204,18 +206,22 @@ export function gmailConnector(f: Fetch = fetch): Connector {
       const q = source.queries[query] as any;
       let search = String(q.q ?? "");
       for (const [k, v] of Object.entries(params)) search = search.replaceAll(`{${k}}`, String(v ?? ""));
-      const token = source.credentials ? refreshToken(await secrets.get(source.credentials), f) : adcToken(f);
-      const base = `https://gmail.googleapis.com/gmail/v1/users/${c.user ?? "me"}`;
-      const list = await call(f, token, `${base}/messages?maxResults=${Number(q.max ?? 50)}&q=${encodeURIComponent(search)}`);
-      if (!list.ok) throw new Error(`${source.id}.${query}: Gmail HTTP ${list.status}`);
-      const ids: { id: string }[] = ((await list.json()) as any).messages ?? [];
+      const boxes: { mailbox: string; credentials?: string; user?: string }[] = c.mailboxes ?? [{ mailbox: c.mailbox, credentials: source.credentials, user: c.user }];
       const rows: Record<string, unknown>[] = [];
-      for (const { id } of ids) {
-        const res = await call(f, token, `${base}/messages/${id}?format=full`);
-        if (!res.ok) throw new Error(`${source.id}.${query}: Gmail HTTP ${res.status}`);
-        rows.push(gmailRow(await res.json(), String(c.mailbox ?? "")));
+      for (const box of boxes) {
+        const cred = box.credentials ?? source.credentials;
+        const token = cred ? refreshToken(await secrets.get(cred), f) : adcToken(f);
+        const base = `https://gmail.googleapis.com/gmail/v1/users/${box.user ?? "me"}`;
+        const list = await call(f, token, `${base}/messages?maxResults=${Number(q.max ?? 50)}&q=${encodeURIComponent(search)}`);
+        if (!list.ok) throw new Error(`${source.id}.${query} (${box.mailbox}): Gmail HTTP ${list.status}`);
+        const ids: { id: string }[] = ((await list.json()) as any).messages ?? [];
+        for (const { id } of ids) {
+          const res = await call(f, token, `${base}/messages/${id}?format=full`);
+          if (!res.ok) throw new Error(`${source.id}.${query} (${box.mailbox}): Gmail HTTP ${res.status}`);
+          rows.push({ ...gmailRow(await res.json(), String(box.mailbox ?? "")), mailbox: String(box.mailbox ?? "").toLowerCase() });
+        }
       }
-      return rows;
+      return rows.sort((a, b) => String(b.sent_at).localeCompare(String(a.sent_at)));
     },
   };
 }

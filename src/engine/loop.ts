@@ -448,6 +448,9 @@ function scheduleGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
 
 async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
   const ga = run.goahead!;
+  const rehearsal = eng.ws.config.mode === "rehearsal";
+  // Rehearsal: held once, after its guards passed; it stays held (no slot churn) until the workspace goes live.
+  if (rehearsal && ga.held_at) return;
   if (tx.now > new Date(ga.valid_to)) {
     // slot passed (VALOR was down): take a new one
     eng.emit(tx, "goahead.expired", { key: ga.key }, { task: t, run });
@@ -475,6 +478,10 @@ async function issueGoAhead(eng: Engine, tx: Tx, t: Task, run: Run) {
       eng.emit(tx, "task.status", { status: "blocked", reason: `guard ${res.guard}` }, { task: t, run });
       return;
     }
+  }
+  if (rehearsal) {
+    eng.emit(tx, "goahead.held", { key: ga.key, action: t.approval?.action, reason: "workspace is in rehearsal mode" }, { task: t, run });
+    return;
   }
   const leaseMs = tx.s.timing.get(run.agent)?.lease_ms ?? t.expected_ms ?? eng.policy().lease;
   eng.emit(tx, "goahead.issued", { key: ga.key, action: t.approval?.action }, { task: t, run });

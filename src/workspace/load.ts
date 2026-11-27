@@ -151,7 +151,21 @@ export function loadWorkspace(rootIn: string, opts: { strict?: boolean } = {}): 
   const issues: Issue[] = [];
   const cfgFile = join(root, "valor.yaml");
   if (!existsSync(cfgFile)) throw new WorkspaceError([{ file: cfgFile, message: "not a VALOR workspace (valor.yaml missing)" }]);
-  const config = parse(WorkspaceConfig, YAML.parse(read(cfgFile)) ?? {}, cfgFile, issues);
+  const raw = YAML.parse(read(cfgFile)) ?? {};
+  // A deployment profile (VALOR_PROFILE=gcp reads valor.gcp.yaml) swaps adapters and the mailbox, and nothing else:
+  // mode, owners, auth and playbooks stay in valor.yaml, so going live is one reviewed change in one place.
+  const profile = process.env.VALOR_PROFILE;
+  if (profile) {
+    const pf = join(root, `valor.${profile}.yaml`);
+    if (!existsSync(pf)) issues.push({ file: pf, message: `VALOR_PROFILE=${profile} but this file is missing` });
+    else {
+      const over = YAML.parse(read(pf)) ?? {};
+      for (const k of Object.keys(over)) if (!["adapters", "mailbox"].includes(k)) issues.push({ file: pf, message: `a profile may only set adapters and mailbox, not ${k}` });
+      if (over.adapters) raw.adapters = { ...(raw.adapters ?? {}), ...over.adapters };
+      if (over.mailbox) raw.mailbox = over.mailbox;
+    }
+  }
+  const config = parse(WorkspaceConfig, raw, cfgFile, issues);
   if (!config) throw new WorkspaceError(issues);
   const layers = resolveLayers(root, config, issues);
 

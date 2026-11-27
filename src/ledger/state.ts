@@ -101,7 +101,7 @@ export interface Run {
   reinvokes: number;
   submissions: Submission[];
   outcome?: "accepted" | "rework" | "rejected" | "timed_out" | "abandoned" | "superseded" | "failed";
-  goahead?: { token: string; key: string; valid_from: string; valid_to: string; issued_at?: string; slot?: string };
+  goahead?: { token: string; key: string; valid_from: string; valid_to: string; issued_at?: string; slot?: string; held_at?: string };
   play_version?: number;
   cost_usd: number;
 }
@@ -209,6 +209,8 @@ export interface LedgerState {
   standing: Map<string, StandingApproval>;
   tokens: Map<string, string>; // reply token -> run id
   dedupe: Set<string>;
+  /** "<source>:<row key>" already delivered to listeners by `valor poll` */
+  polled: Set<string>;
   lists: Map<string, Set<string>>;
   /** listener id -> timestamps of runs it started, for rate limits */
   listenerStarts: Map<string, string[]>;
@@ -234,6 +236,7 @@ export function emptyState(): LedgerState {
     standing: new Map(),
     tokens: new Map(),
     dedupe: new Set(),
+    polled: new Set(),
     lists: new Map(),
     listenerStarts: new Map(),
     pacing: new Map(),
@@ -369,6 +372,12 @@ export function apply(s: LedgerState, e: VEvent): void {
       break;
     case "goahead.issued":
       if (run?.goahead) run.goahead.issued_at = e.at;
+      break;
+    case "source.polled":
+      for (const k of d.keys ?? []) s.polled.add(`${d.source}:${k}`);
+      break;
+    case "goahead.held":
+      if (run?.goahead) run.goahead.held_at = e.at;
       break;
     case "inbox.opened":
       s.inbox.set(d.item.id, { ...d.item, opened_at: e.at });

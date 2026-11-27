@@ -51,16 +51,22 @@ An agent step with `approval:` runs in two phases. The agent drafts; the owner a
 
 ```sh
 npm install && npm run build
-npx valor init my-workspace && cd my-workspace
+npx valor init my-workspace --owner me --playbooks ../valor-playbooks/outbound-email --deploy gcp && cd my-workspace
 npx valor validate
+npx valor doctor                   # what stands between this workspace and going live
 npx valor goal new hiring --title "Hire a designer" --owner me --done-when "Offer accepted"
 npx valor play run <play> --goal hiring --inputs '{"role":"designer"}'
 npx valor tick --every 60          # or a cron / Cloud Scheduler job running `valor tick`
 npx valor inbox
 npx valor approve <id>             # or rework / reject / answer / cancel / note
 npx valor trace <task id>
+npx valor poll mailbox recent      # pull new rows from a source; each reaches the listeners once
 npx valor mcp                      # owner tools over MCP; `valor mcp --agent <id>` for the agent contract
 ```
+
+A new workspace starts in **rehearsal**: every play runs for real up to the go-ahead (agents draft, checks and guards
+run, the owner approves), and no go-ahead is released, so nothing acts in the world. Going live is one reviewed line
+in `valor.yaml` (`mode: live`) once `valor doctor` shows nothing left to do.
 
 `valor --help` lists every command.
 
@@ -69,15 +75,20 @@ npx valor mcp                      # owner tools over MCP; `valor mcp --agent <i
 | Port | In core | Deployment adapters (separate) |
 |---|---|---|
 | Event store | memory, JSONL file (locked), Postgres (append-only trigger) | |
-| Secrets | env, memory | Google Secret Manager |
-| Objects | local folder | GCS |
+| Secrets | env, memory, Google Secret Manager | |
+| Objects | local folder, GCS | |
 | Git | git CLI, none | |
-| Mail transport | memory, outbox folder | Gmail |
+| Mail transport | memory, outbox folder, Gmail (agent addresses only) | |
 | Agent bindings | pull (MCP / API), email, fixture | |
-| Connectors | fixture, HTTP JSON | Drive, CRM, ... |
+| Connectors | fixture, JSON file, HTTP JSON, Gmail (read-only) | Drive, CRM, ... |
 | Approval identity | git signature, local CLI (opt in), chat (via a verifier port) | |
 
-The Google stack is the default reference deployment, and each piece is swappable.
+The Google stack is the default reference deployment, and each piece is swappable. The Google adapters speak the
+public REST APIs with `fetch`, so the core takes no Google SDK. A deployment profile (`VALOR_PROFILE=gcp` reads
+`valor.gcp.yaml`) swaps adapters and the mailbox only; mode, owners and playbooks stay in `valor.yaml`.
+[deploy/gcp](deploy/gcp/README.md) is the reference deployment: Cloud Scheduler runs a Cloud Run job that clones the
+workspace, polls its sources, runs `valor tick` and pushes the records VALOR wrote. Its setup script prints every
+command and changes nothing until it is run with `--apply`.
 
 ## Layout
 

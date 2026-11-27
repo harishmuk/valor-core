@@ -1,0 +1,20 @@
+# Builds the workspace image. The GitHub token (read-only on core and playbooks) is a build secret, never a layer.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    env: ["DOCKER_BUILDKIT=1"]
+    secretEnv: ["GITHUB_TOKEN"]
+    args:
+      - -c
+      - |
+        printf '%s' "$$GITHUB_TOKEN" > /workspace/.gh && \
+        docker build -f deploy/Dockerfile --secret id=github_token,src=/workspace/.gh \
+          --build-arg CORE_REF=${_CORE_REF} --build-arg PLAYBOOKS_REF=${_PLAYBOOKS_REF} -t ${_IMAGE} . && \
+        rm -f /workspace/.gh
+images: ["${_IMAGE}"]
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/valor-build-github-token/versions/latest
+      env: GITHUB_TOKEN
+options: { logging: CLOUD_LOGGING_ONLY }
+substitutions: { _IMAGE: "", _CORE_REF: main, _PLAYBOOKS_REF: main }

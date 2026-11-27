@@ -250,6 +250,12 @@ export const Identity = z.object({
 
 export const WorkspaceConfig = z.object({
   name: z.string(),
+  /**
+   * rehearsal: every play runs for real up to the go-ahead (agents draft, checks and guards run, the owner approves),
+   * but no go-ahead is ever released, so nothing acts in the world. live: go-aheads are released.
+   * Switching to live is a change to this file, so it is reviewed like any other change.
+   */
+  mode: z.enum(["rehearsal", "live"]).default("live"),
   /** Accountable people. A goal's owner is one of these and is the only one whose approvals count for it. */
   owners: z.record(z.string(), Identity),
   auth: z
@@ -268,8 +274,10 @@ export const WorkspaceConfig = z.object({
       events: z.object({ kind: z.string() }).passthrough().default({ kind: "file", path: ".valor/ledger/events.jsonl" }),
       secrets: z.object({ kind: z.string() }).passthrough().default({ kind: "env" }),
       objects: z.object({ kind: z.string() }).passthrough().default({ kind: "local", path: ".valor/objects" }),
+      /** VALOR's own mail to email agents: outbox (files for a sender to deliver) or gmail { credentials: secret://... } */
+      mail: z.object({ kind: z.string() }).passthrough().default({ kind: "outbox" }),
     })
-    .default({ events: { kind: "file", path: ".valor/ledger/events.jsonl" }, secrets: { kind: "env" }, objects: { kind: "local", path: ".valor/objects" } }),
+    .default({ events: { kind: "file", path: ".valor/ledger/events.jsonl" }, secrets: { kind: "env" }, objects: { kind: "local", path: ".valor/objects" }, mail: { kind: "outbox" } }),
   loop: z
     .object({
       nudge_after: duration.default("30m"),

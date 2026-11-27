@@ -1,0 +1,7 @@
+# Deployment profile for Google Cloud, read when VALOR_PROFILE=gcp (the Cloud Run job sets it).
+# A profile swaps adapters and the mailbox only. mode, owners and playbooks stay in valor.yaml.
+adapters:
+  events: { kind: postgres, url_env: VALOR_DATABASE_URL }
+  secrets: { kind: gcp-secret-manager }          # project from GOOGLE_CLOUD_PROJECT
+  objects: { kind: gcs, bucket: CHANGE-ME-evidence }
+  mail: { kind: outbox }                         # or { kind: gmail, credentials: secret://valor-mail } once agents are reached by email

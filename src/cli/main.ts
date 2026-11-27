@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import YAML from "yaml";
@@ -15,13 +16,17 @@ import { handleInboundEmail } from "../agents/email.js";
 import { agentServer, ownerServer, serveStdio } from "../mcp/server.js";
 import { stringifyFrontMatter } from "../util/frontmatter.js";
 import { aboutFor } from "./about.js";
+import { readiness } from "../engine/readiness.js";
+import { pollSource } from "../engine/poll.js";
 import type { CorrectionDef } from "../workspace/schema.js";
 import { PostgresEventStore } from "../adapters/eventstore-postgres.js";
 
 const HELP = `valor: run VALOR from a terminal, Claude Code or Codex
 
-  valor init [dir]                          scaffold a workspace
+  valor init [dir] [--name N] [--owner O] [--email E] [--playbooks a,b] [--mode rehearsal|live] [--deploy gcp]
+                                            scaffold a workspace (rehearsal by default: nothing acts until it goes live)
   valor validate                            schema-check every file; corrections must be append-only
+  valor doctor [--json]                     what stands between this workspace and going live (exit 1 if live and not ready)
   valor tick [--every 60]                   run the execution loop once (or every N seconds)
   valor inbox [--json]                      what is waiting on the owner
   valor approve|rework|reject|answer|cancel|note <id> [text] [--as owner] [--cites <chat msg id>] [--except a,b]
@@ -34,7 +39,9 @@ const HELP = `valor: run VALOR from a terminal, Claude Code or Codex
   valor eval <play> --agent A [--goal G]    start an eval run;  valor eval report <batch> [--threshold 0.8]
   valor learn                               tune timing, propose eval cases and plays
   valor ingest <source> --event JSON [--name N]   deliver an outside event to listeners
+  valor poll <source> <query> [--params JSON]     pull new rows from a source and deliver each once to its listeners
   valor email-in <mail.json>                deliver an inbound agent email
+  valor email-in <query> --source S         read agent replies from VALOR's mailbox source, each once
   valor mcp [--agent A]                     MCP server on stdio: owner tools, or the agent contract for A
   valor db migrate                          create the Postgres event table (adapters.events.kind=postgres)
 `;
@@ -66,6 +73,12 @@ async function main(argv: string[]) {
       name: { type: "string" },
       threshold: { type: "string" },
       tags: { type: "string" },
+      params: { type: "string" },
+      source: { type: "string" },
+      deploy: { type: "string" },
+      email: { type: "string" },
+      playbooks: { type: "string" },
+      mode: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -74,7 +87,7 @@ async function main(argv: string[]) {
   const root = resolve(o.root!);
   const out = (v: unknown) => process.stdout.write((typeof v === "string" ? v : JSON.stringify(v, null, 2)) + "\n");
 
-  if (cmd === "init") return init(resolve(p[1] ?? root));
+  if (cmd === "init") return init(resolve(p[1] ?? root), { name: o.name, owner: o.owner, email: o.email, playbooks: o.playbooks?.split(",").filter(Boolean), mode: o.mode, deploy: o.deploy });
   if (cmd === "validate") {
     let issues;
     try {
@@ -180,6 +193,21 @@ async function main(argv: string[]) {
         await tick(eng);
         return out(r);
       }
+      case "doctor": {
+        const r = await readiness(eng.ws, issues, eng.secrets, await eng.state());
+        if (o.json) out(r);
+        else for (const i of r) out(`${i.status === "ok" ? "ok  " : i.status === "todo" ? "TODO" : "info"}  ${i.area.padEnd(8)} ${i.message}`);
+        const todo = r.filter((i) => i.status === "todo").length;
+        if (!o.json) out(todo ? `\n${todo} to do before this workspace can go live.` : "\nReady to go live.");
+        if (todo && eng.ws.config.mode === "live") process.exitCode = 1;
+        return;
+      }
+      case "poll": {
+        if (!p[1] || !p[2]) throw new Error("usage: valor poll <source> <query> [--params JSON]");
+        const r = await pollSource(eng, p[1], p[2], o.params ? JSON.parse(o.params) : {});
+        await tick(eng);
+        return out(r);
+      }
       case "learn":
         return out(await learn(eng));
       case "ingest": {
@@ -188,6 +216,14 @@ async function main(argv: string[]) {
         return out(r);
       }
       case "email-in": {
+        if (o.source) {
+          // agent replies read from VALOR's own mailbox through a read-only source (e.g. gmail), each once
+          const r = await pollSource(eng, o.source, p[1] ?? "inbox", o.params ? JSON.parse(o.params) : {}, (row) =>
+            handleInboundEmail(eng, { message_id: String(row.rfc822_id ?? row.message_id), from: String(row.from), to: String(row.to ?? "").split(","), subject: String(row.subject ?? ""), text: String(row.text ?? ""), authentication_results: row.authentication_results as string | undefined }, transport),
+          );
+          await tick(eng);
+          return out(r);
+        }
         const m = JSON.parse(readFileSync(p[1], "utf8"));
         m.attachments = (m.attachments ?? []).map((a: any) => ({ name: a.name, data: Buffer.from(a.base64 ?? "", "base64") }));
         const r = await handleInboundEmail(eng, m, transport);
@@ -209,8 +245,8 @@ async function main(argv: string[]) {
 /** Corrections are append-only: a committed correction file may never be modified or deleted. */
 function appendOnlyIssues(root: string) {
   try {
-    const out = execFileSync("git", ["log", "--format=", "--name-status", "--diff-filter=MDR", "--", "corrections/"], { cwd: root, encoding: "utf8" });
-    const changed = execFileSync("git", ["status", "--porcelain", "--", "corrections/"], { cwd: root, encoding: "utf8" });
+    const out = execFileSync("git", ["log", "--format=", "--name-status", "--diff-filter=MDR", "--", "corrections/"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const changed = execFileSync("git", ["status", "--porcelain", "--", "corrections/"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     const bad = [...out.split("\n"), ...changed.split("\n").filter((l) => /^\s?[MDR]/.test(l))].filter(Boolean);
     return bad.map((l) => ({ file: l.trim().split(/\s+/).pop()!, message: "corrections are append-only: this file was modified, renamed or deleted" }));
   } catch {
@@ -218,24 +254,46 @@ function appendOnlyIssues(root: string) {
   }
 }
 
-function init(dir: string) {
+function init(dir: string, o: { name?: string; owner?: string; email?: string; playbooks?: string[]; mode?: string; deploy?: string } = {}) {
   if (existsSync(join(dir, "valor.yaml"))) throw new Error(`${dir} is already a workspace`);
+  const mode = o.mode ?? "rehearsal";
+  if (!["rehearsal", "live"].includes(mode)) throw new Error("--mode is rehearsal or live");
+  const owner = o.owner ?? "owner";
   mkdirSync(dir, { recursive: true });
+  const name = o.name ?? (dir.split(/[\\/]/).pop() || "my-workspace");
   writeFileSync(
     join(dir, "valor.yaml"),
-    YAML.stringify({
-      name: "my-workspace",
-      owners: { owner: { email: "owner@example.com", signing_keys: [] } },
-      auth: { methods: ["git-signature", "local-cli"], local_cli_principal: "owner" },
-      playbooks: [],
-      collections: { work: { paths: ["context/work"], sensitivity: "private" } },
-    }),
+    `# VALOR workspace: the last layer on top of the core and its playbooks. Overrides, never forks.\n` +
+      YAML.stringify({
+        name,
+        mode,
+        owners: { [owner]: { ...(o.email ? { email: o.email } : {}), signing_keys: [] } },
+        auth: { methods: ["git-signature", "local-cli"], local_cli_principal: owner },
+        playbooks: o.playbooks ?? [],
+        collections: { work: { paths: ["context/work"], sensitivity: "private" } },
+        adapters: { events: { kind: "file", path: ".valor/ledger/events.jsonl" }, secrets: { kind: "env" }, objects: { kind: "local", path: ".valor/objects" }, mail: { kind: "outbox" } },
+      }),
   );
-  for (const d of ["goals", "plays", "skills", "guards", "agents", "sources", "listeners", "corrections", "records", "context/work"]) mkdirSync(join(dir, d), { recursive: true });
+  for (const d of ["goals", "plays", "skills", "guards", "agents", "sources", "listeners", "corrections", "records", "context/work"]) {
+    mkdirSync(join(dir, d), { recursive: true });
+    if (!["goals", "context/work"].includes(d)) writeFileSync(join(dir, d, ".gitkeep"), "");
+  }
   writeFileSync(join(dir, "CONTEXT.md"), "# Global context\n\nPreferences and rules for all work.\n");
-  writeFileSync(join(dir, "grants.yaml"), "grants: []\n");
-  writeFileSync(join(dir, ".gitignore"), ".valor/\n");
-  process.stdout.write(`initialised ${dir}\n`);
+  writeFileSync(join(dir, "context/work/README.md"), "Shared knowledge agents may read, by grant.\n");
+  writeFileSync(join(dir, "grants.yaml"), "# Default deny: nothing is readable until a grant says so.\ngrants: []\n");
+  writeFileSync(join(dir, ".gitignore"), ".valor/\nnode_modules/\n.env\n");
+  if (o.deploy) {
+    // deploy/<target> ships next to src/ and dist/ in the core package
+    const tpl = fileURLToPath(new URL(`../../deploy/${o.deploy}`, import.meta.url));
+    if (!existsSync(tpl)) throw new Error(`no deployment template "${o.deploy}"`);
+    mkdirSync(join(dir, "deploy"), { recursive: true });
+    for (const f of readdirSync(tpl)) {
+      if (f === `valor.${o.deploy}.yaml`) copyFileSync(join(tpl, f), join(dir, f));
+      else copyFileSync(join(tpl, f), join(dir, "deploy", f === "polls.example" ? "polls" : f));
+    }
+    appendFileSync(join(dir, ".gitignore"), "deploy/deploy.env\n");
+  }
+  process.stdout.write(`initialised ${dir} (${mode})\nnext: add goals, agents and sources, then \`valor validate\` and \`valor doctor\`\n`);
 }
 
 main(process.argv.slice(2)).catch((e) => {

@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import type { SourceDef } from "../workspace/schema.js";
 import type { SecretStore } from "../adapters/secrets.js";
 import { gmailConnector } from "../adapters/google.js";
+import { imapConnector } from "../adapters/imap.js";
+import { dnsConnector } from "../adapters/dns.js";
 
 /**
  * Port: a connector type reads one kind of source, read-only. Agents call named queries through VALOR,
@@ -54,7 +56,7 @@ export const httpJsonConnector: Connector = {
  */
 export const jsonFileConnector: Connector = fixtureConnector;
 
-export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "json-file": jsonFileConnector, "http-json": httpJsonConnector, gmail: gmailConnector() };
+export const builtinConnectors: Record<string, Connector> = { fixture: fixtureConnector, "json-file": jsonFileConnector, "http-json": httpJsonConnector, gmail: gmailConnector(), mailbox: imapConnector(), dns: dnsConnector() };
 
 export function mask(rows: Record<string, unknown>[], fields: string[]): Record<string, unknown>[] {
   if (!fields.length) return rows;

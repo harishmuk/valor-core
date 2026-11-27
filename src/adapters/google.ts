@@ -87,6 +87,18 @@ export class GcpSecretStore implements SecretStore {
     this.cache.set(name, v);
     return v;
   }
+  /** Creates the secret if it is new, then adds the value as its latest version. */
+  async set(ref: string, value: string) {
+    const name = (this.o.prefix ?? "") + ref.replace(/^secret:\/\//, "");
+    const f = this.o.fetch ?? fetch;
+    const token = this.o.token ?? adcToken(f);
+    const base = `https://secretmanager.googleapis.com/v1/projects/${this.o.project}/secrets`;
+    const made = await call(f, token, `${base}?secretId=${encodeURIComponent(name)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ replication: { automatic: {} }, labels: { owner: "valor" } }) });
+    if (!made.ok && made.status !== 409) throw new Error(`could not create secret ${name} in Secret Manager (HTTP ${made.status})`);
+    const res = await call(f, token, `${base}/${encodeURIComponent(name)}:addVersion`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ payload: { data: Buffer.from(value, "utf8").toString("base64") } }) });
+    if (!res.ok) throw new Error(`could not store secret ${name} in Secret Manager (HTTP ${res.status})`);
+    this.cache.set(name, value);
+  }
 }
 
 // ------------------------------------------------------------------ Cloud Storage
@@ -149,8 +161,8 @@ export function bodyHash(text: string): string {
   return createHash("sha256").update(norm, "utf8").digest("hex");
 }
 
-const addr = (v: string | undefined) => (/<([^>]+)>/.exec(v ?? "")?.[1] ?? v ?? "").trim().toLowerCase();
-const addrs = (v: string | undefined) => (v ?? "").split(",").map(addr).filter(Boolean);
+export const addr = (v: string | undefined) => (/<([^>]+)>/.exec(v ?? "")?.[1] ?? v ?? "").trim().toLowerCase();
+export const addrs = (v: string | undefined) => (v ?? "").split(",").map(addr).filter(Boolean);
 
 function textOf(part: any): string {
   if (!part) return "";
@@ -166,16 +178,25 @@ function textOf(part: any): string {
  * One Gmail message as a source row. `kind` is code, not judgment: sent (from the mailbox itself), bounce (a
  * delivery status notice), auto_reply (Auto-Submitted or a vacation responder), otherwise reply.
  */
+/**
+ * What kind of message this is, decided by code from headers only (never by reading intent): sent (from the mailbox
+ * itself), bounce, auto_reply, or reply. Shared by every mailbox connector. `h` has lower-cased header names.
+ */
+export function classifyMail(h: Record<string, string>, from: string, mailbox: string, text: string): { kind: string; recipient?: string } {
+  let kind = "reply";
+  if (from === mailbox.toLowerCase()) kind = "sent";
+  else if (/^(mailer-daemon|postmaster)@/.test(from) || /multipart\/report/i.test(h["content-type"] ?? "") || /delivery status notification|undeliverable|delivery has failed|returned mail|failure notice/i.test(h.subject ?? "")) kind = "bounce";
+  else if ((h["auto-submitted"] && h["auto-submitted"] !== "no") || h["x-autoreply"] || /^(auto|automatic reply|out of office)/i.test(h.subject ?? "")) kind = "auto_reply";
+  const recipient = kind === "bounce" ? (h["x-failed-recipients"] ?? /(?:to|recipient)[^<\n]*<?([\w.+-]+@[\w.-]+)>?/i.exec(text)?.[1] ?? "").toLowerCase() : undefined;
+  return recipient ? { kind, recipient } : { kind };
+}
+
 export function gmailRow(msg: any, mailbox: string): Record<string, unknown> {
   const h = Object.fromEntries((msg.payload?.headers ?? []).map((x: any) => [String(x.name).toLowerCase(), String(x.value)]));
   const from = addr(h.from);
   const text = textOf(msg.payload);
   const to = addrs(h.to);
-  let kind = "reply";
-  if (from === mailbox.toLowerCase()) kind = "sent";
-  else if (/^(mailer-daemon|postmaster)@/.test(from) || /multipart\/report/i.test(h["content-type"] ?? "") || /delivery status notification|undeliverable|delivery has failed/i.test(h.subject ?? "")) kind = "bounce";
-  else if ((h["auto-submitted"] && h["auto-submitted"] !== "no") || h["x-autoreply"] || /^(auto|automatic reply|out of office)/i.test(h.subject ?? "")) kind = "auto_reply";
-  const recipient = kind === "bounce" ? (h["x-failed-recipients"] ?? /(?:to|recipient)[^<\n]*<?([\w.+-]+@[\w.-]+)>?/i.exec(text)?.[1] ?? "").toLowerCase() : undefined;
+  const { kind, recipient } = classifyMail(h, from, mailbox, text);
   return {
     message_id: msg.id,
     rfc822_id: h["message-id"],

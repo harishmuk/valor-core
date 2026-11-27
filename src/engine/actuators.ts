@@ -5,6 +5,7 @@ import type { SecretStore } from "../adapters/secrets.js";
 import type { Evidence } from "../ledger/state.js";
 import { GmailMailTransport, adcToken, bodyHash, refreshToken, type Fetch } from "../adapters/google.js";
 import { newId } from "../util/ids.js";
+import { smtpActuator } from "../adapters/imap.js";
 
 export interface ActResult {
   /** what VALOR itself saw happen: message ids, event ids, order ids */
@@ -74,4 +75,4 @@ export function gmailActuator(f: Fetch = fetch): Actuator {
   };
 }
 
-export const builtinActuators: Record<string, Actuator> = { fixture: fixtureActuator, gmail: gmailActuator() };
+export const builtinActuators: Record<string, Actuator> = { fixture: fixtureActuator, mailbox: smtpActuator(), gmail: gmailActuator() };

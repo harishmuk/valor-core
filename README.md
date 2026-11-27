@@ -76,13 +76,13 @@ in `valor.yaml` (`mode: live`) once `valor doctor` shows nothing left to do.
 | Port | In core | Deployment adapters (separate) |
 |---|---|---|
 | Event store | memory, JSONL file (locked), Postgres (append-only trigger) | |
-| Secrets | env, memory, Google Secret Manager | |
+| Secrets | env, memory, file (one machine, owner-only), Google Secret Manager; file and Secret Manager are writable by `valor mailbox add` / `valor secret set` | |
 | Objects | local folder, GCS | |
 | Git | git CLI, none | |
 | Mail transport | memory, outbox folder, Gmail (agent addresses only) | |
-| Actuators (company resources) | fixture (records to a file), Gmail send | Calendar, CRM, ... |
+| Actuators (company resources) | fixture (records to a file), mailbox (SMTP send, filed in Sent over IMAP), Gmail API send | Calendar, CRM, ... |
 | Agent bindings | pull (MCP / API), email, fixture | |
-| Connectors | fixture, JSON file, HTTP JSON, Gmail (read-only) | Drive, CRM, ... |
+| Connectors | fixture, JSON file, HTTP JSON, mailbox (IMAP, read-only), Gmail API (read-only), DNS (SPF, DKIM, DMARC, MX) | Drive, CRM, ... |
 | Approval identity | git signature, local CLI (opt in), chat (via a verifier port) | |
 
 The Google stack is the default reference deployment, and each piece is swappable. The Google adapters speak the
@@ -91,6 +91,25 @@ public REST APIs with `fetch`, so the core takes no Google SDK. A deployment pro
 [deploy/gcp](deploy/gcp/README.md) is the reference deployment: Cloud Scheduler runs a Cloud Run job that clones the
 workspace, polls its sources, runs `valor tick` and pushes the records VALOR wrote. Its setup script prints every
 command and changes nothing until it is run with `--apply`.
+
+## Mailboxes
+
+Every mailbox connects the same way, whoever hosts it: IMAP to read, SMTP to send, one password per mailbox in
+VALOR's vault, and a provider preset for hosts and folders (`google`, `namecheap-private-email`, `zoho`, `fastmail`,
+or `custom` with hosts). For Google that password is an app password; Google refuses the account password over
+IMAP/SMTP.
+
+```sh
+valor mailbox add alex@example.com --provider namecheap-private-email --lane alex --name "Alex Rivera"
+# asks for the password (hidden, or piped on stdin), stores it as secret://mailbox-alex, writes
+# resources/mailbox-alex.yaml, adds the mailbox to sources/mailbox.yaml, then logs in to check it. Sends nothing.
+valor mailbox test mailbox-alex
+```
+
+Passwords are the one exception to "tokens, not passwords": many providers offer nothing else, and one way for every
+mailbox is worth more. They live only in the secret store, are read only by VALOR's adapters, and are never shown to
+an agent. Never paste one into a chat. VALOR sends each approved email once: its Message-ID comes from the go-ahead's
+key, VALOR looks for it in Sent before sending, and files the message in Sent when the provider does not.
 
 ## Layout
 

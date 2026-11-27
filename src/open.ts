@@ -1,12 +1,12 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { loadWorkspace, type Issue, type Workspace } from "./workspace/load.js";
 import { Engine, type EngineOptions } from "./engine/engine.js";
 import { installLoop } from "./engine/loop.js";
 import { FileEventStore } from "./adapters/eventstore-file.js";
 import { PostgresEventStore } from "./adapters/eventstore-postgres.js";
 import { MemoryEventStore } from "./adapters/eventstore-memory.js";
-import { EnvSecretStore, type SecretStore } from "./adapters/secrets.js";
+import { EnvSecretStore, FileSecretStore, type SecretStore } from "./adapters/secrets.js";
 import { LocalObjectStore, type ObjectStore } from "./adapters/objects.js";
 import { GcpSecretStore, GcsObjectStore, GmailMailTransport, adcToken, refreshToken } from "./adapters/google.js";
 import { CliGit, NoGit } from "./adapters/git.js";
@@ -45,10 +45,12 @@ export async function eventStoreFor(root: string, cfg: { kind: string; [k: strin
   }
 }
 
-export function secretStoreFor(cfg: { kind: string; [k: string]: unknown }): SecretStore {
+export function secretStoreFor(cfg: { kind: string; [k: string]: unknown }, root?: string): SecretStore {
   switch (cfg.kind) {
     case "env":
       return new EnvSecretStore(String(cfg.prefix ?? "VALOR_SECRET_"));
+    case "file":
+      return new FileSecretStore(resolve(root ?? ".", String(cfg.path ?? ".valor/secrets.json")));
     case "gcp-secret-manager":
       return new GcpSecretStore({ project: String(cfg.project ?? process.env.GOOGLE_CLOUD_PROJECT), prefix: cfg.prefix as string | undefined });
     default:
@@ -92,7 +94,7 @@ export async function openValor(root: string, overrides: Partial<EngineOptions> 
   const { ws, issues } = loadWorkspace(root);
   const a = ws.config.adapters;
   const store = overrides.store ?? (await eventStoreFor(ws.root, a.events as any, overrides.now));
-  const secrets = overrides.secrets ?? secretStoreFor(a.secrets as any);
+  const secrets = overrides.secrets ?? secretStoreFor(a.secrets as any, ws.root);
   let transport: MailTransport | undefined;
   const bindings = { ...(overrides.bindings ?? {}) };
   if (ws.config.mailbox && !bindings.email) {

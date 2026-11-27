@@ -4,6 +4,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readF
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { addMailbox, readHidden, testMailbox } from "./mailbox.js";
 import YAML from "yaml";
 import { openValor } from "../open.js";
 import { loadWorkspace, WorkspaceError } from "../workspace/load.js";
@@ -40,6 +41,12 @@ const HELP = `valor: run VALOR from a terminal, Claude Code or Codex
   valor learn                               tune timing, propose eval cases and plays
   valor ingest <source> --event JSON [--name N]   deliver an outside event to listeners
   valor poll <source> <query> [--params JSON]     pull new rows from a source and deliver each once to its listeners
+  valor mailbox add <address> --provider P [--lane L] [--name "Sender"] [--user U] [--imap-host H --smtp-host H] [--skip-test]
+                                            connect a mailbox: asks for its password (hidden, or piped on stdin) and puts it
+                                            straight into the vault; P = google (app password), namecheap-private-email, zoho,
+                                            fastmail, or custom with hosts. Then logs in to check it; sends nothing
+  valor mailbox test <resource>             log in to a connected mailbox over IMAP and SMTP; sends nothing
+  valor secret set <name>                   store a secret from a hidden prompt (or stdin) in the workspace's secret store
   valor email-in <mail.json>                deliver an inbound agent email
   valor email-in <query> --source S         read agent replies from VALOR's mailbox source, each once
   valor mcp [--agent A]                     MCP server on stdio: owner tools, or the agent contract for A
@@ -79,6 +86,12 @@ async function main(argv: string[]) {
       email: { type: "string" },
       playbooks: { type: "string" },
       mode: { type: "string" },
+      provider: { type: "string" },
+      lane: { type: "string" },
+      user: { type: "string" },
+      "imap-host": { type: "string" },
+      "smtp-host": { type: "string" },
+      "skip-test": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -201,6 +214,33 @@ async function main(argv: string[]) {
         if (!o.json) out(todo ? `\n${todo} to do before this workspace can go live.` : "\nReady to go live.");
         if (todo && eng.ws.config.mode === "live") process.exitCode = 1;
         return;
+      }
+      case "mailbox": {
+        if (p[1] === "add") {
+          if (!p[2]) throw new Error("usage: valor mailbox add <address> --provider P [--lane L] [--name N]");
+          const pw = await readHidden(`Password for ${p[2]} (${o.provider === "google" ? "a Google app password" : "hidden"}): `);
+          const r = await addMailbox(root, eng.secrets, { address: p[2], provider: o.provider, lane: o.lane, name: o.name, user: o.user, imapHost: o["imap-host"], smtpHost: o["smtp-host"] }, pw);
+          out(`stored ${r.secret} in ${(eng.ws.config.adapters.secrets as any).kind}; wrote ${r.file}${r.source ? `; added to ${r.source}` : ""}`);
+          for (const n of r.notes) out(`- ${n}`);
+          if (!o["skip-test"]) {
+            const t = await testMailbox(r.resource, eng.secrets);
+            out(`login ok: IMAP ${t.imap}; SMTP ${t.smtp}. Nothing was sent.`);
+          }
+          return;
+        }
+        if (p[1] === "test") {
+          const res = eng.ws.resources.get(p[2] ?? "");
+          if (!res) throw new Error(`no resource ${p[2]}; see resources/`);
+          const t = await testMailbox(res, eng.secrets);
+          return out(`login ok: IMAP ${t.imap}; SMTP ${t.smtp}. Nothing was sent.`);
+        }
+        throw new Error("usage: valor mailbox add|test");
+      }
+      case "secret": {
+        if (p[1] !== "set" || !p[2]) throw new Error("usage: valor secret set <name>");
+        if (!eng.secrets.set) throw new Error("this workspace's secret store (env) cannot be written; set the environment variable yourself");
+        await eng.secrets.set(`secret://${p[2].replace(/^secret:\/\//, "")}`, await readHidden(`Value for ${p[2]} (hidden): `));
+        return out(`stored secret://${p[2].replace(/^secret:\/\//, "")}`);
       }
       case "poll": {
         if (!p[1] || !p[2]) throw new Error("usage: valor poll <source> <query> [--params JSON]");

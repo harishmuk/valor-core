@@ -26,7 +26,7 @@ The implementation plan proposed TypeScript + Temporal + Postgres + git + email/
 | 7 | Listeners, sources, permissions | Core |
 | 8 | Evals and learn | Core |
 | 9 | First playbook | harishmuk/valor-playbooks `outbound-email` |
-| 10 | Customer workspace deployment: rehearsal mode, `valor init --deploy`, `valor doctor`, `valor poll`, Gmail transport and read-only Gmail connector, Secret Manager, GCS, deployment profiles, Cloud Run + Cloud Scheduler template | Core; first workspace is Selfplay's own |
+| 10 | Customer workspace deployment: rehearsal mode, `valor init --deploy`, `valor doctor`, `valor poll`, Gmail transport and read-only Gmail connector, company resources in the vault (actuators, `approval.act`, `act`), one mailbox adapter for every provider (IMAP/SMTP, `valor mailbox add`), DNS connector, Secret Manager, GCS, deployment profiles, Cloud Run + Cloud Scheduler template | Core; first workspace is Selfplay's own |
 
 ## Not in core, on purpose
 

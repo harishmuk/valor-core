@@ -7,7 +7,7 @@ import { MemorySecretStore, FileSecretStore } from "../src/adapters/secrets.js";
 import { imapConnector, smtpActuator, testMailbox, type ImapFactory, type MailServer, type SmtpFactory } from "../src/adapters/imap.js";
 import { dnsConnector } from "../src/adapters/dns.js";
 import { bodyHash, GcpSecretStore } from "../src/adapters/google.js";
-import { addMailbox, mailboxResourceId } from "../src/cli/mailbox.js";
+import { addMailbox, mailboxResourceId, parseCsv, upsertLane } from "../src/cli/mailbox.js";
 
 /** A fake mail provider: folders of raw messages, an SMTP that delivers to it, and a log of every login. */
 function fakeProvider(o: { smtpSavesSent?: boolean; sentFolder?: string; password?: string } = {}) {
@@ -176,6 +176,27 @@ describe("mailboxes over IMAP and SMTP, one way for every provider", () => {
     expect(calls[0].url).toContain("/projects/p/secrets?secretId=valor-mailbox-alex");
     expect(calls[1].url).toContain("/secrets/valor-mailbox-alex:addVersion");
     expect(Buffer.from(calls[1].body.payload.data, "base64").toString()).toBe("pw");
+  });
+});
+
+describe("connecting many mailboxes at once", () => {
+  it("reads the CSV (quoted values, comments), refuses a password column, and keeps each lane in data/senders.json", () => {
+    const rows = parseCsv('address,provider,lane,name,daily_cap\r\n# Namecheap\r\nsam@mycintra.com,namecheap-private-email,sam,"Sam Lee, Cintra",30\r\nana@buycintra.com,google,ana,Ana,\r\n');
+    expect(rows).toEqual([
+      { address: "sam@mycintra.com", provider: "namecheap-private-email", lane: "sam", name: "Sam Lee, Cintra", daily_cap: "30" },
+      { address: "ana@buycintra.com", provider: "google", lane: "ana", name: "Ana", daily_cap: "" },
+    ]);
+    expect(() => parseCsv("address,provider,password\na@b.com,google,x\n")).toThrow(/password column/);
+    const root = mkdtempSync(join(tmpdir(), "valor-lanes-"));
+    expect(upsertLane(root, { id: "sam", mailbox: "sam@mycintra.com", resource: "mailbox-sam" })).toBeUndefined();
+    mkdirSync(join(root, "data"));
+    writeFileSync(join(root, "data/senders.json"), JSON.stringify({ get: [{ id: "sam", postal_address: "1 Main St", status: "warming" }] }));
+    upsertLane(root, { id: "sam", name: "Sam Lee", mailbox: "sam@mycintra.com", resource: "mailbox-sam", daily_cap: 30 });
+    upsertLane(root, { id: "ana", mailbox: "ana@buycintra.com", resource: "mailbox-ana" });
+    expect(JSON.parse(readFileSync(join(root, "data/senders.json"), "utf8")).get).toEqual([
+      { id: "sam", postal_address: "1 Main St", status: "warming", name: "Sam Lee", mailbox: "sam@mycintra.com", domain: "mycintra.com", resource: "mailbox-sam", daily_cap: 30 },
+      { status: "active", id: "ana", mailbox: "ana@buycintra.com", domain: "buycintra.com", resource: "mailbox-ana" },
+    ]);
   });
 });
 

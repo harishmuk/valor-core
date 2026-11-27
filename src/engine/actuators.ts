@@ -9,7 +9,8 @@ import { newId } from "../util/ids.js";
 export interface ActResult {
   /** what VALOR itself saw happen: message ids, event ids, order ids */
   evidence: Evidence[];
-  pointer?: { system: string; id: string };
+  /** thread_id lets a follow-up action continue the same conversation (a reply in the same email thread) */
+  pointer?: { system: string; id: string; thread_id?: string };
 }
 
 /**
@@ -37,7 +38,8 @@ export const fixtureActuator: Actuator = {
     const row = { id, message_id: id, key, at, sent_at: at, ...(from ? { from } : {}), ...params, ...(typeof params.body === "string" ? { body_sha256: bodyHash(params.body) } : {}) };
     (data[list] ??= []).push(row);
     writeFileSync(file, JSON.stringify(data, null, 2));
-    return { evidence: [{ kind: "message_id", value: id }], pointer: { system: resource.id, id } };
+    const thread_id = typeof params.thread_id === "string" && params.thread_id ? params.thread_id : id;
+    return { evidence: [{ kind: "message_id", value: id }], pointer: { system: resource.id, id, thread_id } };
   },
 };
 
@@ -52,9 +54,14 @@ export function gmailActuator(f: Fetch = fetch): Actuator {
       const c = resource.actuator as any;
       const token = resource.credentials ? refreshToken(await secrets.get(resource.credentials), f) : adcToken(f);
       let sentId = "";
+      let threadId = "";
       const capture: Fetch = (async (url: any, init: any) => {
         const res = await f(url, init);
-        if (res.ok) sentId = String(((await res.clone().json()) as any).id ?? "");
+        if (res.ok) {
+          const j = (await res.clone().json()) as any;
+          sentId = String(j.id ?? "");
+          threadId = String(j.threadId ?? "");
+        }
         return res;
       }) as Fetch;
       const t = new GmailMailTransport({ token, user: c.user, fetch: capture });
@@ -62,7 +69,7 @@ export function gmailActuator(f: Fetch = fetch): Actuator {
         { from: c.mailbox, to: String(params.to), reply_to: c.mailbox, subject: String(params.subject ?? ""), text: String(params.body ?? ""), references: params.in_reply_to ? String(params.in_reply_to) : undefined },
         params.thread_id ? String(params.thread_id) : undefined,
       );
-      return { evidence: [{ kind: "message_id", value: sentId }], pointer: { system: resource.id, id: sentId } };
+      return { evidence: [{ kind: "message_id", value: sentId }], pointer: { system: resource.id, id: sentId, ...(threadId ? { thread_id: threadId } : {}) } };
     },
   };
 }

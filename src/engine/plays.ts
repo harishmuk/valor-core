@@ -223,7 +223,14 @@ async function checkStep(eng: Engine, tx: Tx, pr: PlayRun, step: StepDef, handle
     case "agent": {
       const t = st.task_id ? tx.s.tasks.get(st.task_id) : undefined;
       if (!t) return;
-      if (t.status === "done") patch({ status: "done", output: t.final?.deliverable ?? t.final?.pointer ?? (t.record ? { record: t.record } : null) });
+      if (t.status === "done") {
+        // An approved action's output is the approved draft plus where it landed (output.pointer), so later steps can
+        // follow it up: reply in the same thread, update the same booking.
+        const f = t.final;
+        const d = f?.deliverable;
+        const output = d && typeof d === "object" && !Array.isArray(d) && f?.pointer ? { ...(d as object), pointer: f.pointer } : (d ?? f?.pointer ?? (t.record ? { record: t.record } : null));
+        patch({ status: "done", output });
+      }
       else if (t.status === "failed" || t.status === "cancelled") patch({ status: "failed", error: `task ${t.id} ${t.status}` });
       return;
     }

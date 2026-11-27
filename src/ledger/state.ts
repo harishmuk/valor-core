@@ -112,7 +112,7 @@ export interface Submission {
   summary: string;
   evidence: Evidence[];
   deliverable?: unknown;
-  pointer?: { system: string; id: string; url?: string };
+  pointer?: { system: string; id: string; url?: string; thread_id?: string };
   cost_usd: number;
   time_ms?: number;
   earnings?: { amount: number; currency: string; direction: "in" | "saved" | "spent" }[];

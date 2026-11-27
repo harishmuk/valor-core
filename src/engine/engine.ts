@@ -12,7 +12,7 @@ import { stringifyFrontMatter } from "../util/frontmatter.js";
 import { DefaultAuthenticator, type Authenticator } from "./auth.js";
 import { PullBinding, type AgentBinding, type WakeContext } from "./bindings.js";
 import { buildPack, type ContextPack } from "./context.js";
-import { decide } from "./permissions.js";
+import { decide, decidePlay } from "./permissions.js";
 import { builtinConnectors, mask, type Connector } from "./sources.js";
 import { builtinActuators, type Actuator, type ActResult } from "./actuators.js";
 import type { SecretStore } from "../adapters/secrets.js";
@@ -528,6 +528,40 @@ export class Engine {
       this.emit(tx, "resource.acted", { resource: resourceId, action, agent: agentId, key, params_sha256: sha256(Buffer.from(JSON.stringify(params))), result }, { task, actor: agentId ? `agent:${agentId}` : "valor" });
     });
     return { ...result, key };
+  }
+
+  /**
+   * VALOR acts for a play's code step (start a mailbox's warmup, pause a sequence): only actions marked
+   * `requires: grant`, only with an act grant to `play:<id>`, never in rehearsal, each key once. A refusal or failure
+   * is recorded and raised to the owner as an alert; it never fails the play run.
+   */
+  async actForPlay(playRunId: string, stepId: string, resourceId: string, action: string, params: Record<string, unknown>, key: string): Promise<void> {
+    const s = await this.state();
+    const pr = s.playRuns.get(playRunId);
+    if (!pr) return;
+    const note = (kind: "resource.refused" | "resource.failed", reason: string, alert: boolean) =>
+      this.tx((tx) => {
+        this.emit(tx, kind, { resource: resourceId, action, agent: null, play: pr.play_id, step: stepId, key, reason }, { playRunId });
+        if (alert) this.openInbox(tx, { kind: "alert", goal_id: pr.goal_id, play_run_id: playRunId, step_id: stepId, ask: `VALOR could not ${action} through ${resourceId} for ${pr.play_id}: ${reason}`, priority: 2 }, { playRunId });
+      });
+    const res = this.ws.resources.get(resourceId);
+    if (!res || !res.actions[action]) return note("resource.refused", `unknown resource action ${resourceId}.${action}`, true);
+    if (res.actions[action].requires !== "grant") return note("resource.refused", `${resourceId}.${action} needs the owner's approval, so a code step cannot ask for it`, true);
+    if (res.status !== "active") return note("resource.refused", `resource ${resourceId} is paused`, false);
+    if (this.ws.config.mode === "rehearsal") return note("resource.refused", "workspace is in rehearsal mode: nothing acts", false);
+    const d = decidePlay(this.ws.grants, pr.play_id, `resource:${resourceId}#${action}`, pr.goal_id, this.now());
+    if (!d.allowed) return note("resource.refused", d.reason, true);
+    if (s.events.some((e) => e.kind === "resource.acted" && e.data.key === key)) return;
+    const act = this.actuators[String(res.actuator.type)];
+    if (!act) return note("resource.refused", `no actuator for type ${res.actuator.type}`, true);
+    try {
+      const result = await act.act(res, action, params, { secrets: this.secrets, root: this.ws.root, key, now: this.now() });
+      await this.tx((tx) => {
+        this.emit(tx, "resource.acted", { resource: resourceId, action, agent: null, play: pr.play_id, step: stepId, key, params_sha256: sha256(Buffer.from(JSON.stringify(params))), result }, { playRunId });
+      });
+    } catch (err: any) {
+      await note("resource.failed", String(err?.message ?? err), true);
+    }
   }
 
   /** VALOR hands in the result of an action it performed itself, so the act-phase checks verify it like any other. */

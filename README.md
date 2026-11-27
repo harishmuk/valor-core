@@ -80,9 +80,9 @@ in `valor.yaml` (`mode: live`) once `valor doctor` shows nothing left to do.
 | Objects | local folder, GCS | |
 | Git | git CLI, none | |
 | Mail transport | memory, outbox folder, Gmail (agent addresses only) | |
-| Actuators (company resources) | fixture (records to a file), mailbox (SMTP send, filed in Sent over IMAP), Gmail API send | Calendar, CRM, ... |
+| Actuators (company resources) | fixture (records to a file), mailbox (SMTP send, filed in Sent over IMAP), Smartlead warmup, Gmail API send | Calendar, CRM, ... |
 | Agent bindings | pull (MCP / API), email, fixture | |
-| Connectors | fixture, JSON file, HTTP JSON, mailbox (IMAP, read-only), Gmail API (read-only), DNS (SPF, DKIM, DMARC, MX) | Drive, CRM, ... |
+| Connectors | fixture, JSON file, HTTP JSON, mailbox (IMAP, read-only), Gmail API (read-only), DNS (SPF, DKIM, DMARC, MX), Smartlead mailbox health | Drive, CRM, ... |
 | Approval identity | git signature, local CLI (opt in), chat (via a verifier port) | |
 
 The Google stack is the default reference deployment, and each piece is swappable. The Google adapters speak the

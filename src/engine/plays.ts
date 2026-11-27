@@ -160,6 +160,15 @@ async function startStep(eng: Engine, tx: Tx, pr: PlayRun, step: StepDef, extra:
           list: (name: string) => tx.s.lists.get(name) ?? new Set<string>(),
           query: (source: string, query: string, params: Record<string, unknown> = {}) => queryInTx(eng, tx, null, pr.initiator, pr.goal_id, source, query, params),
         });
+        // A code step may change ledger lists (list -> { add, remove }) and ask VALOR to act on company resources
+        // (acts: [{ resource, action, params }]) for actions that need no owner approval, under a grant to the play.
+        for (const [list, ch] of Object.entries((output?.lists ?? {}) as Record<string, { add?: string[]; remove?: string[] }>)) {
+          const have = tx.s.lists.get(list) ?? new Set<string>();
+          for (const v of ch.add ?? []) if (!have.has(String(v).toLowerCase())) eng.emit(tx, "list.appended", { list, value: v, by: `play:${play.id}` }, { playRunId: pr.id });
+          for (const v of ch.remove ?? []) if (have.has(String(v).toLowerCase())) eng.emit(tx, "list.removed", { list, value: v, by: `play:${play.id}` }, { playRunId: pr.id });
+        }
+        const acts = (output?.acts ?? []) as { resource: string; action: string; params?: Record<string, unknown>; key?: string }[];
+        acts.forEach((a, i) => tx.effects.push(() => eng.actForPlay(pr.id, step.id, a.resource, a.action, a.params ?? {}, a.key ?? `${pr.id}:${step.id}:${i}`)));
         patch({ status: "done", output: output ?? null });
       } catch (err: any) {
         patch({ status: "failed", error: err.message });

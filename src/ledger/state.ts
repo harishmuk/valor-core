@@ -443,6 +443,9 @@ export function apply(s: LedgerState, e: VEvent): void {
       s.lists.set(d.list, l);
       break;
     }
+    case "list.removed":
+      s.lists.get(d.list)?.delete(String(d.value).toLowerCase());
+      break;
     case "record.written":
       s.records.set(`${d.type}/${d.id}`, { type: d.type, id: d.id, version: d.version, path: d.path, task_id: e.task_id! });
       if (task) task.record = { type: d.type, id: d.id, version: d.version };

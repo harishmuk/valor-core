@@ -273,7 +273,7 @@ export type ListenerDef = z.infer<typeof ListenerDef>;
 export const GrantDef = z.object({
   id: z.string(),
   /** "agent:<id>" or "initiator:trust:low" / "initiator:trust:high" */
-  principal: z.string().regex(/^(agent:[\w-]+|initiator:trust:(low|high))$/),
+  principal: z.string().regex(/^(agent:[\w-]+|initiator:trust:(low|high)|play:[\w-]+)$/),
   /** "collection:<id>", "source:<id>", "source:<id>#<query>", "resource:<id>" or "resource:<id>#<action>" */
   resource: z.string().regex(/^(collection:[\w-]+|source:[\w-]+(#[\w-]+)?|resource:[\w-]+(#[\w-]+)?)$/),
   /** act: use a company resource through VALOR (resource:... only) */

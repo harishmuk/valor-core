@@ -58,3 +58,12 @@ export function decide(
   }
   return { allowed: false, agent_grant: agentGrant?.id, reason: `work started by ${initiator.kind} with ${initiator.trust} trust may not read ${resource}` };
 }
+
+/**
+ * May a play's own code step have VALOR act on a resource? Only with an explicit act grant to `play:<id>`
+ * (never through an agent or initiator grant), and only for actions that do not need the owner's approval.
+ */
+export function decidePlay(grants: GrantDef[], playId: string, resource: string, goalId: string | undefined, now: Date): Decision {
+  const g = find(grants, `play:${playId}`, resource, "act", goalId, now);
+  return g ? { allowed: true, reason: `play ${playId} has act grant ${g.id}` } : { allowed: false, reason: `play ${playId} has no act grant on ${resource}` };
+}

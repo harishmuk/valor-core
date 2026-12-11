@@ -46,7 +46,10 @@ export async function makeEngine(wsDir: string, flags: Record<string, string | t
   const ledger = new Ledger(runtimePool(), authz);
   const dir = resolve(wsDir);
   const localAgents = flags['test-agents'] ? makeTestAgents({ registryPath: join(dir, 'data', 'suppliers.json') }) : {};
-  const engine = new Engine({ workspaceDir: dir, ledger, authz, localAgents, judge: claudeJudge(), tickMs: 1000 });
+  const extraAgents = flags['test-agents']
+    ? [{ id: 'test-agent', kind: 'agent' as const, title: 'Scripted test agent', handles: ['*'], adapter: { type: 'local' as const, name: String(flags['test-agents'] === true ? 'good' : flags['test-agents']) }, rank: 0, limits: { concurrent: 5 }, test_setup: { mail_from: 'test-agent@agents.test' } }]
+    : [];
+  const engine = new Engine({ workspaceDir: dir, ledger, authz, localAgents, extraAgents, judge: claudeJudge(), tickMs: 1000 });
   await engine.init();
   return engine;
 }

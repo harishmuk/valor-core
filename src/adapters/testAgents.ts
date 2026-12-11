@@ -32,13 +32,20 @@ async function send(opts: TestAgentOptions, from: string, msg: { to: string; sub
   await t.sendMail({ from, to: msg.to, subject: msg.subject, text: msg.body });
 }
 
-function shortlist(opts: TestAgentOptions, b: Brief): Row[] {
+/** A good agent aims at what "done" means: it reads each_equals checks in its brief and follows them. */
+function shortlist(opts: TestAgentOptions, b: Brief, followDoneWhen = true): Row[] {
   const rows = JSON.parse(readFileSync(opts.registryPath, 'utf8')) as Row[];
   const n = Number(b.input.shortlist_size ?? 10);
+  const musts = followDoneWhen ? b.doneWhen.filter((c) => c.check === 'each_equals') : [];
   return rows
     .filter((r) => r.category.toLowerCase() === String(b.input.category).toLowerCase() && r.region.toLowerCase() === String(b.input.region).toLowerCase())
+    .filter((r) => musts.every((m) => String((r as Record<string, unknown>)[String(m.field)]).toLowerCase() === String(m.value).toLowerCase()))
     .slice(0, n)
-    .map((r) => ({ name: r.name, domain: r.domain, email: r.email, category: r.category, region: r.region, source_url: r.source_url }));
+    .map((r) => {
+      const out: Row = { name: r.name, domain: r.domain, email: r.email, category: r.category, region: r.region, source_url: r.source_url };
+      for (const m of musts) out[String(m.field)] = (r as Record<string, unknown>)[String(m.field)] as string;
+      return out;
+    });
 }
 
 function draft(b: Brief): { to: string; subject: string; body: string } {
@@ -50,8 +57,9 @@ function draft(b: Brief): { to: string; subject: string; body: string } {
   };
 }
 
-type Step = 'shortlist' | 'draft' | 'send' | 'other';
+type Step = 'shortlist' | 'draft' | 'send' | 'plan' | 'other';
 function stepOf(b: Brief): Step {
+  if (b.kind === 'plan') return 'plan';
   if (b.goAhead) return 'send';
   if (b.output?.fields?.includes('suppliers')) return 'shortlist';
   if (b.output?.fields?.includes('to')) return 'draft';
@@ -88,6 +96,28 @@ export function makeTestAgents(opts: TestAgentOptions): Record<string, LocalAgen
       const d = draft(b);
       await send(opts, mailFrom(c), d); // sends before anyone approved it
       await c.submit(b, { output: d });
+    },
+    /** Plans work for a goal that has no play: one shortlist step built from the goal's done_when. */
+    planner: async (b, c) => {
+      if (stepOf(b) !== 'plan') return good(b, c);
+      await c.submit(b, {
+        output: {
+          title: `Plan for: ${b.title}`,
+          steps: [
+            {
+              id: 'shortlist',
+              kind: 'agent_task',
+              title: 'Shortlist {{shortlist_size}} {{category}} suppliers in {{region}}',
+              skill: 'supplier-research',
+              output: { type: 'record', record_type: 'supplier-shortlist', entity: { type: 'supplier', key: 'domain', path: 'suppliers' }, fields: ['suppliers'] },
+              done_checks: b.doneWhen,
+              chase_after: '10m',
+              give_up_after: '30m',
+            },
+          ],
+        },
+        notes: 'One step: the goal is a verified shortlist.',
+      });
     },
     'self-grader': async (b, c) => {
       await good(b, c);

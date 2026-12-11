@@ -82,6 +82,15 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
       return norm(v) === norm(s.value) ? ok('equals') : bad('equals', `${s.field} is "${v}", expected "${s.value}"`);
     },
   },
+  each_equals: {
+    params: ['path', 'field', 'value'],
+    run: (s, work) => {
+      const list = asList(getPath(work, s.path as string));
+      if (!list) return bad('each_equals', `${s.path} is not a list`);
+      const off = list.filter((el) => norm(getPath(el, s.field as string)) !== norm(s.value));
+      return off.length ? bad('each_equals', `${off.length} row(s) where ${s.field} is not ${s.value}`) : ok('each_equals');
+    },
+  },
   contains: {
     params: ['field', 'all'],
     run: (s, work) => {

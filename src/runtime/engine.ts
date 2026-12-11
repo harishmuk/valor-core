@@ -2,7 +2,7 @@ import { Ledger } from '../ledger/gatekeeper.js';
 import { apply, emptyState, fold, PlayRunView, State, TaskView } from '../ledger/views.js';
 import { Action, Entry, EntryType, NewEntry } from '../ledger/types.js';
 import { loadWorkspace, Workspace } from '../defs/loader.js';
-import { ActionStep, AgentTaskStep, Play, Step } from '../defs/schemas.js';
+import { ActionStep, Agent, AgentTaskStep, Play, Step } from '../defs/schemas.js';
 import { SourceRegistry, Sources } from '../adapters/sources.js';
 import { Judge } from '../checks/index.js';
 import { ActorClient, Brief, invokeHttpService, LocalAgent } from './actors.js';
@@ -12,6 +12,9 @@ import { Verifier } from './verifier.js';
 import { RecordWriter } from './records.js';
 import { getPath, render } from '../util/template.js';
 import { WorkspaceAuthz } from './authz.js';
+import { compilePlay } from '../compiler/compile.js';
+import { runChecks } from '../checks/index.js';
+import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration } from '../util/ids.js';
 
 export interface EngineOptions {
@@ -25,6 +28,8 @@ export interface EngineOptions {
   tickMs?: number;
   /** When given, the engine registers its workspace's access.yaml with it. */
   authz?: WorkspaceAuthz;
+  /** Agent definitions added in memory (for example, local test agents for a demo). */
+  extraAgents?: Agent[];
 }
 
 const CLOSED = new Set(['done', 'failed', 'cancelled']);
@@ -47,13 +52,15 @@ export class Engine implements RuntimeContext {
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly playVersions = new Map<string, Play>();
   private ticking: Promise<void> | null = null;
+  /** Play runs that must use one actor only (eval runs score a chosen actor). */
+  readonly actorOverride = new Map<string, string>();
   private timer?: NodeJS.Timeout;
   private stopListening?: () => Promise<void>;
   readonly errors: string[] = [];
 
   constructor(private readonly opts: EngineOptions) {
     this.ledger = opts.ledger;
-    this.ws = loadWorkspace(opts.workspaceDir);
+    this.ws = this.load();
     this.workspace = opts.workspaceId ?? this.ws.name;
     this.sources = opts.sources ?? new SourceRegistry(this.ws.sources, this.ws.dir);
     this.localAgents = opts.localAgents ?? {};
@@ -65,8 +72,14 @@ export class Engine implements RuntimeContext {
   }
 
   /** Reload definitions from disk (after an approved change). Running play runs keep their version. */
+  private load(): Workspace {
+    const ws = loadWorkspace(this.opts.workspaceDir);
+    for (const a of this.opts.extraAgents ?? []) ws.agents[a.id] = { def: a, layer: 'runtime', path: '(added in memory)', body: '' };
+    return ws;
+  }
+
   reloadDefinitions(): void {
-    this.ws = loadWorkspace(this.opts.workspaceDir);
+    this.ws = this.load();
     if (!this.opts.sources) this.sources = new SourceRegistry(this.ws.sources, this.ws.dir);
     for (const p of Object.values(this.ws.plays)) this.playVersions.set(`${p.def.id}@${p.def.version}`, p.def);
   }
@@ -77,7 +90,16 @@ export class Engine implements RuntimeContext {
 
   async init(): Promise<this> {
     this.state = fold(await this.ledger.read(this.workspace, { includeTest: true }));
+    this.registerPlannedPlays();
     return this;
+  }
+
+  /** Plays adopted from approved plans live in the ledger (the plan task's output): load them back. */
+  private registerPlannedPlays(): void {
+    for (const t of Object.values(this.state.tasks)) {
+      const play = (t.output as { play?: Play } | undefined)?.play;
+      if (t.kind === 'plan' && t.status === 'done' && play) this.registerPlay(play);
+    }
   }
 
   async refresh(): Promise<void> {
@@ -104,17 +126,22 @@ export class Engine implements RuntimeContext {
     if (goal.template) throw new Error(`${goalId} is a template: copy it and fill the blanks`);
     const play = opts.play ?? (goal.play ? this.ws.plays[goal.play]?.def : undefined);
     if (!play) throw new Error(`Goal ${goalId} has no play; start it with the planner`);
+    return this.startPlay(play, goalId, { ...goal.input, ...(opts.input ?? {}) }, by, opts.test);
+  }
+
+  /** Start a run of a given play version. */
+  async startPlay(play: Play, goal: string, input: Record<string, unknown>, by: string, test = false): Promise<string> {
     this.registerPlay(play);
-    const input: Record<string, unknown> = {};
-    for (const [k, spec] of Object.entries(play.inputs)) if (spec.default !== undefined) input[k] = spec.default;
-    Object.assign(input, goal.input, opts.input ?? {});
+    const full: Record<string, unknown> = {};
+    for (const [k, spec] of Object.entries(play.inputs)) if (spec.default !== undefined) full[k] = spec.default;
+    Object.assign(full, input);
     const playrun = newId('run');
     await this.append({
       type: 'playrun.started',
       subject: playrun,
       writer: by,
-      test: opts.test,
-      body: { playrun, goal: goalId, play: play.id, playVersion: play.version, layer: this.ws.plays[play.id]?.layer, input, startedBy: by },
+      test,
+      body: { playrun, goal, play: play.id, playVersion: play.version, layer: this.ws.plays[play.id]?.layer, input: full, startedBy: by },
     });
     return playrun;
   }
@@ -282,6 +309,29 @@ export class Engine implements RuntimeContext {
 
   private async checkOutcomes(run: PlayRunView, play: Play): Promise<void> {
     const end = () => this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, status: 'done' } });
+    if (!run.test) {
+      const goal = this.ws.goals[run.goal]?.def;
+      if (goal?.done_when.length && !run.outcomes.done_when) {
+        const last = run.steps[play.steps.at(-1)!.id]?.output;
+        const checks = await runChecks(goal.done_when, last, { input: run.input, sources: this.sources, judge: this.judge });
+        const met = checks.every((c) => c.pass);
+        await this.append({ type: 'outcome.observed', subject: run.id, writer: 'runtime:verifier', body: { playrun: run.id, outcome: 'done_when', met, detail: checks.filter((c) => !c.pass).map((c) => `${c.name}: ${c.detail}`).join('; ') || 'the goal is met' } });
+        if (!met) return void (await this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', body: { playrun: run.id, status: 'failed', reason: 'the goal was not met' } }));
+      }
+      if (play.first_runs_reviewed > 0) {
+        const reviewed = Object.values(this.state.playruns).filter((r) => !r.test && r.play === play.id && r.status === 'done').length;
+        const review = this.tasksOf(run.id, 'review')[0];
+        if (review || reviewed < play.first_runs_reviewed) {
+          if (!review) {
+            const task = newId('task');
+            await this.append({ type: 'task.created', subject: task, writer: 'runtime:loop', body: { task, playrun: run.id, goal: run.goal, step: 'review', kind: 'inbox', title: `Review run ${reviewed + 1} of ${play.first_runs_reviewed}: ${play.title}`, input: { input: run.input, item: run.steps[play.steps.at(-1)!.id]?.output } } });
+            return;
+          }
+          if (review.status === 'cancelled') return void (await this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', body: { playrun: run.id, status: 'failed', reason: 'the owner did not accept the result' } }));
+          if (review.status !== 'done') return;
+        }
+      }
+    }
     if (run.test || !play.outcomes.length) return void (await end());
     let pending = 0;
     for (const o of play.outcomes) {
@@ -341,7 +391,14 @@ export class Engine implements RuntimeContext {
   private async advanceTask(task: TaskView): Promise<void> {
     const decision = this.latestDecision(task);
     if (task.status === 'awaiting_approval') {
-      if (!decision || decision.target !== 'action') return;
+      if (!decision || (decision.target !== 'action' && decision.target !== 'plan')) return;
+      if (task.kind === 'plan' && decision.decision === 'approve' && decision.actionHash === task.pendingAction?.hash) {
+        const play = task.pendingAction!.action.params.play as Play;
+        const goal = this.ws.goals[task.goal ?? '']?.def;
+        const playrun = await this.startPlay(play, task.goal ?? '', goal?.input ?? {}, decision.by);
+        await this.append({ type: 'task.closed', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, status: 'done', output: { play, playrun } } });
+        return;
+      }
       if (decision.decision === 'reject' || decision.actionHash !== task.pendingAction?.hash) {
         await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, kind: 'rejected', note: decision.note ?? 'rejected' } });
         await this.append({ type: 'task.closed', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, status: 'cancelled', reason: `rejected by ${decision.by}` } });
@@ -377,6 +434,8 @@ export class Engine implements RuntimeContext {
   }
 
   private candidates(task: TaskView, step: Step | undefined): string[] {
+    const only = task.playrun ? this.actorOverride.get(task.playrun) : undefined;
+    if (only) return this.agentDef(only) ? [only] : [];
     const want = step && 'actor' in step ? step.actor : 'any';
     const stepId = task.kind === 'plan' ? 'plan' : task.step;
     return Object.values(this.ws.agents)
@@ -401,12 +460,19 @@ export class Engine implements RuntimeContext {
     if (current && (current.status === 'running' || current.status === 'submitted')) {
       if (current.status === 'submitted') {
         const result =
-          task.kind === 'action'
-            ? await this.verifier.verifyAction(task, current, step as ActionStep)
-            : await this.verifier.verifyTask(task, current, step as AgentTaskStep, (task.input as { input: Record<string, unknown> }).input);
+          task.kind === 'plan'
+            ? this.verifyPlan(task, current.submissions.at(-1)?.output)
+            : task.kind === 'action'
+              ? await this.verifier.verifyAction(task, current, step as ActionStep)
+              : await this.verifier.verifyTask(task, current, step as AgentTaskStep, (task.input as { input: Record<string, unknown> }).input);
         await this.append({ type: 'verdict.recorded', subject: task.id, writer: 'runtime:verifier', test: task.test, body: { task: task.id, attempt: current.id, pass: result.pass, checks: result.checks, breach: result.breach || undefined } });
         const failed = result.checks.filter((c) => !c.pass).map((c) => `${c.name}: ${c.detail ?? 'failed'}`);
         await this.append({ type: 'attempt.ended', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, attempt: current.id, status: result.pass ? 'passed' : result.breach ? 'breach' : 'failed', reason: failed.join('; ') || undefined } });
+        if (result.pass && task.kind === 'plan') {
+          const action = { kind: 'plan.adopt', params: { play: (result as { play?: Play }).play } };
+          await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, kind: 'awaiting_approval', action, actionHash: actionHash(action), guard: 'plans', note: 'The owner approves the plan before it runs' } });
+          return;
+        }
         if (result.pass) {
           const sub = current.submissions.at(-1)!;
           let output = sub.pointer ? { ...((sub.output as object) ?? {}), pointer: sub.pointer } : sub.output;
@@ -455,6 +521,18 @@ export class Engine implements RuntimeContext {
     this.invoke(task, attempt, next, handoff);
   }
 
+  /** A plan is checked like any other work: it must be a play the compiler accepts. */
+  verifyPlan(task: TaskView, output: unknown): { pass: boolean; checks: CheckResult[]; breach: boolean; play?: Play } {
+    const goal = this.ws.goals[task.goal ?? '']?.def;
+    const o = (output ?? {}) as { title?: string; steps?: unknown[] };
+    const inputs = Object.fromEntries(Object.entries(goal?.input ?? {}).map(([k, v]) => [k, { type: typeof v === 'number' ? 'number' : 'string', required: false, default: v }]));
+    const parsed = Play.safeParse({ id: `${task.goal}-plan`, version: 1, title: o.title ?? `Plan for ${task.goal}`, inputs, steps: o.steps, outcomes: [], first_runs_reviewed: goal?.runs_reviewed_by_owner ?? 3 });
+    if (!parsed.success) return { pass: false, breach: false, checks: [{ name: 'plan_shape', pass: false, detail: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') }] };
+    const errors = compilePlay(this.ws, parsed.data).filter((d) => d.severity === 'error');
+    const checks: CheckResult[] = [{ name: 'plan_compiles', pass: !errors.length, detail: errors.map((e) => `${e.where}: ${e.message}`).join('; ') || 'compiles' }];
+    return { pass: !errors.length, breach: false, checks, play: parsed.data };
+  }
+
   brief(task: TaskView, attempt: string, handoff?: string): Brief {
     const step = this.stepOf(task);
     const input = (task.input as { input?: Record<string, unknown> }).input ?? {};
@@ -467,11 +545,21 @@ export class Engine implements RuntimeContext {
       attempt,
       kind: task.kind,
       title: task.title,
-      instructions: [skill?.body.trim(), step && 'instructions' in step ? step.instructions : undefined].filter(Boolean).join('\n\n'),
+      instructions:
+        task.kind === 'plan'
+          ? `Plan how to reach this goal as steps from the core's step library (agent_task, action, call_source, compute, wait, inbox). Return {title, steps}. Each agent task needs done_checks, chase_after and give_up_after. The goal is done when: ${JSON.stringify(goal?.done_when ?? [])}. Skills you may name: ${Object.keys(this.ws.skills).join(', ')}.`
+          : [skill?.body.trim(), step && 'instructions' in step ? step.instructions : undefined].filter(Boolean).join('\n\n'),
       input,
       item,
       output: step?.kind === 'agent_task' ? { type: step.output.type, fields: step.output.fields } : undefined,
-      doneWhen: step?.kind === 'agent_task' ? (render(step.done_checks, { ...input, input, item }) as Brief['doneWhen']) : step?.kind === 'action' ? [step.verify] : [],
+      doneWhen:
+        task.kind === 'plan'
+          ? (goal?.done_when ?? [])
+          : step?.kind === 'agent_task'
+            ? (render(step.done_checks, { ...input, input, item }) as Brief['doneWhen'])
+            : step?.kind === 'action'
+              ? [step.verify]
+              : [],
       context: {
         workspace: this.ws.context.workspace,
         goal: task.goal ? this.ws.context.goals[task.goal] : undefined,
@@ -518,7 +606,7 @@ export class Engine implements RuntimeContext {
   async approve(person: string, taskId: string, decision: 'approve' | 'reject', note?: string): Promise<void> {
     const task = this.state.tasks[taskId];
     if (!task) throw new Error(`No task ${taskId}`);
-    const target = task.status === 'awaiting_approval' ? 'action' : 'escalation';
+    const target = task.status === 'awaiting_approval' ? (task.kind === 'plan' ? 'plan' : 'action') : 'escalation';
     await this.append({
       type: 'approval.given',
       subject: taskId,

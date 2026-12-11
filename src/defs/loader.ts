@@ -130,8 +130,10 @@ function loadLayer(ws: Workspace, dir: string, name: string, kind: 'company' | '
       const cd = parse(EvalCase, { id: c, ...YAML.parse(readFileSync(cp, 'utf8')) }, cp, err);
       if (cd) cases.push({ def: cd, reference: existsSync(rp) ? YAML.parse(readFileSync(rp, 'utf8')) : null, layer: name, path: cp });
     }
-    // A layer that owns its copy of a play also owns its eval cases; otherwise it inherits them.
-    if (cases.length || !ws.evalCases[def.id]) ws.evalCases[def.id] = cases;
+    // Eval cases add up across layers; a higher layer's case with the same id replaces the lower one.
+    const merged = new Map((ws.evalCases[def.id] ?? []).map((c) => [c.def.id, c]));
+    for (const c of cases) merged.set(c.def.id, c);
+    ws.evalCases[def.id] = [...merged.values()];
   }
 
   for (const id of dirs(join(dir, 'skills'))) {

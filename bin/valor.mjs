@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { register } from 'node:module';
-import { pathToFileURL } from 'node:url';
-register('tsx/esm', pathToFileURL('./'));
+// The valor command: runs the TypeScript sources through tsx, no build step.
+import { register } from 'tsx/esm/api';
+register();
 await import('../src/cli/main.ts');

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Source } from '../defs/schemas.js';
 import { Defined } from '../defs/loader.js';
@@ -102,8 +102,10 @@ export class SourceRegistry implements Sources {
     const rel = String(s.config.path ?? '');
     const p = [resolve(this.baseDir, rel), resolve(layerDir, rel)].find((x) => existsSync(x));
     if (!p) throw new Error(`Source ${s.id}: file not found: ${rel}`);
-    if (!this.cache.has(p)) this.cache.set(p, JSON.parse(readFileSync(p, 'utf8')));
-    return this.cache.get(p)!;
+    // Re-read when the file changes: a source shows the world as it is now.
+    const key = `${p}@${statSync(p).mtimeMs}`;
+    if (!this.cache.has(key)) this.cache.set(key, JSON.parse(readFileSync(p, 'utf8')));
+    return this.cache.get(key)!;
   }
 
   async query(source: string, query: string, params: Record<string, unknown>): Promise<Record<string, unknown>[]> {

@@ -134,7 +134,7 @@ export class Engine implements RuntimeContext {
   }
 
   /** Start a run of a given play version. */
-  async startPlay(play: Play, goal: string, input: Record<string, unknown>, by: string, test = false): Promise<string> {
+  async startPlay(play: Play, goal: string, input: Record<string, unknown>, by: string, test = false, trigger?: { listener: string; key: string }): Promise<string> {
     this.registerPlay(play);
     const full: Record<string, unknown> = {};
     for (const [k, spec] of Object.entries(play.inputs)) if (spec.default !== undefined) full[k] = spec.default;
@@ -145,7 +145,7 @@ export class Engine implements RuntimeContext {
       subject: playrun,
       writer: by,
       test,
-      body: { playrun, goal, play: play.id, playVersion: play.version, layer: this.ws.plays[play.id]?.layer, input: full, startedBy: by },
+      body: { playrun, goal, play: play.id, playVersion: play.version, layer: this.ws.plays[play.id]?.layer, input: full, startedBy: by, trigger },
     });
     return playrun;
   }
@@ -160,8 +160,50 @@ export class Engine implements RuntimeContext {
     return this.ticking;
   }
 
+  private readonly listenerPolledAt = new Map<string, number>();
+
+  /**
+   * The listener runner: watch each enabled listener's source on its schedule
+   * and start the goal once per new item. Whether an item already started a
+   * run is read from the ledger, so a restart never starts it twice.
+   */
+  async runListeners(): Promise<void> {
+    for (const l of Object.values(this.ws.listeners).map((x) => x.def)) {
+      if (!l.enabled) continue;
+      const last = this.listenerPolledAt.get(l.id);
+      if (last !== undefined && this.now() - last < parseDuration(l.every)) continue;
+      this.listenerPolledAt.set(l.id, this.now());
+      const goal = this.ws.goals[l.start.goal]?.def;
+      if (!goal) {
+        this.errors.push(`listener ${l.id}: no goal ${l.start.goal}`);
+        continue;
+      }
+      let rows: Record<string, unknown>[];
+      try {
+        rows = await this.sources.query(l.source, l.query, l.params);
+      } catch (e) {
+        this.errors.push(`listener ${l.id}: ${(e as Error).message}`);
+        continue;
+      }
+      const started = new Set(Object.values(this.state.playruns).filter((r) => r.trigger?.listener === l.id).map((r) => r.trigger!.key));
+      for (const row of rows) {
+        const key = String(getPath(row, l.dedupe_key) ?? '');
+        if (!key || started.has(key)) continue;
+        const input = Object.fromEntries(Object.entries(l.start.input_from_item).map(([name, field]) => [name, getPath(row, field)]));
+        const play = goal.play ? this.ws.plays[goal.play]?.def : undefined;
+        if (!play) {
+          this.errors.push(`listener ${l.id}: goal ${goal.id} has no play`);
+          break;
+        }
+        await this.startPlay(play, goal.id, { ...goal.input, ...input }, 'runtime:listeners', false, { listener: l.id, key });
+        started.add(key);
+      }
+    }
+  }
+
   private async doTick(): Promise<void> {
     await this.refresh();
+    await this.runListeners();
     for (const run of Object.values(this.state.playruns)) {
       if (run.status !== 'running') continue;
       try {

@@ -28,6 +28,8 @@ export const bodySchemas = {
     layer: z.string().optional(),
     input: Json,
     startedBy: z.string(),
+    /** When a listener started the run: which listener, and the item's dedupe key. */
+    trigger: z.object({ listener: z.string(), key: z.string() }).optional(),
   }),
   'playrun.step': z.object({
     playrun: z.string(),

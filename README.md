@@ -58,7 +58,7 @@ it like any other. A chase is a message into the same session. Needs
 
 ```sh
 ./scripts/setup-local.sh     # Mailpit, Postgres roles and databases, vault file, packages, tables
-pnpm test                    # 25 tests: each build step's "done when" (the live Managed Agents test runs with VALOR_LIVE=1)
+pnpm test                    # 28 tests: each build step's "done when" (the live Managed Agents test runs with VALOR_LIVE=1)
 ./bin/valor.mjs run ../valor-example-customer --test-agents
 # UI   http://127.0.0.1:7070   (Inbox, Runs, Ledger, Plays, Updates, Agents)
 # MCP  http://127.0.0.1:7071/mcp
@@ -82,7 +82,7 @@ database, self-grading refused; layered loading and compile errors; a full
 run (shortlist, drafts, approval, send, exact-send check, record, outcomes);
 a quiet agent chased then replaced; a false finish, an invented supplier and
 an early send each caught; an MCP agent and an HTTP service on the same
-contract; the UI driving a run with the ledger streaming live; evals with
+contract; a listener starting each new item once, even after a restart; source, compute and wait steps; a pointer output read back from an outside system; the UI driving a run with the ledger streaming live; evals with
 hidden references; a change gated on evals and replay; copy and own with one
 company change brought in and one left out; Learn; and a goal with no play
 becoming a play.

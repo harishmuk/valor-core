@@ -61,6 +61,7 @@ export interface PlayRunView {
   startedAt: string;
   endedAt?: string;
   startedBy: string;
+  trigger?: { listener: string; key: string };
   test: boolean;
 }
 
@@ -152,6 +153,7 @@ export function apply(s: State, e: Entry): State {
         outcomes: {},
         startedAt: at,
         startedBy: b.startedBy,
+        trigger: b.trigger,
         test: e.test,
       };
       break;

@@ -8,7 +8,7 @@ export function json(v: unknown): string {
 
 export function badge(status: string): string {
   const tone =
-    { done: 'good', passed: 'good', approve: 'good', met: 'good', running: 'info', open: 'info', submitted: 'info', awaiting_approval: 'warn', escalated: 'warn', started: 'info', failed: 'bad', breach: 'bad', timed_out: 'bad', cancelled: 'muted', rejected: 'bad', reject: 'bad', missed: 'bad' }[status] ?? 'muted';
+    { done: 'good', passed: 'good', approve: 'good', met: 'good', running: 'info', open: 'info', submitted: 'info', awaiting_approval: 'warn', escalated: 'warn', started: 'info', failed: 'bad', breach: 'bad', timed_out: 'bad', cancelled: 'muted', skipped: 'muted', rejected: 'bad', reject: 'bad', missed: 'bad' }[status] ?? 'muted';
   return `<span class="badge ${tone}">${esc(status.replace(/_/g, ' '))}</span>`;
 }
 

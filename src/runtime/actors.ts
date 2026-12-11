@@ -64,13 +64,13 @@ export class ActorClient {
 /** An actor that runs inside the runtime process (used for test agents and demos). */
 export type LocalAgent = (brief: Brief, client: ActorClient) => Promise<void>;
 
-/** Calls an HTTP service with the brief; the service answers with its result. */
+/** Calls an HTTP service with the brief; the service answers with its result, and a pointer when it wrote to another system. */
 export async function invokeHttpService(url: string, brief: Brief, client: ActorClient): Promise<void> {
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ brief }) });
   if (!r.ok) {
     await client.note(brief, `service answered HTTP ${r.status}`);
     return;
   }
-  const j = (await r.json()) as { output?: unknown; notes?: string };
-  await client.submit(brief, { output: j.output, notes: j.notes });
+  const j = (await r.json()) as { output?: unknown; notes?: string; pointer?: { system: string; id: string; url?: string } };
+  await client.submit(brief, { output: j.output, notes: j.notes, pointer: j.pointer });
 }

@@ -7,6 +7,7 @@ import { compileWorkspace } from '../compiler/compile.js';
 import { Engine } from '../runtime/engine.js';
 import { WorkspaceAuthz } from '../runtime/authz.js';
 import { startUi, UiExtensions } from '../ui/server.js';
+import { startHooks } from '../ui/hooks.js';
 import { serveMcp } from '../adapters/mcp.js';
 import { makeTestAgents } from '../adapters/testAgents.js';
 import { claudeJudge } from '../runtime/judge.js';
@@ -18,8 +19,9 @@ import { extraCommands, uiExtensions } from './extra.js';
  *
  *   migrate                       create the ledger tables and grants (owner role)
  *   compile   <ws>                check every definition in a workspace
- *   run       <ws>                run the runtime, the UI (:7070) and MCP (:7071)
- *   start     <ws> <goal>         start a goal  [--as person] [--set key=value ...]
+ *   run       <ws>                run the runtime, the UI (:7070), MCP (:7071) and push hooks (:7072)
+ *                                 [--hooks-host 0.0.0.0] lets a container reach the hooks
+ *   start     <ws> <goal>         start a goal  [--as person] [--set key=value ...] [--first actor]
  *   approve   <ws> <task>         approve (or --reject) as a person [--as person]
  *   log       <ws> [subject]      print entries
  *   rebuild   <ws>                rebuild every view from the entries, twice, and compare
@@ -80,13 +82,16 @@ async function main() {
       const mcpPort = Number(flags['mcp-port'] ?? 7071);
       await startUi(engine, uiPort, ext);
       await serveMcp(engine, mcpPort);
-      console.log(`VALOR running for ${engine.workspace}\n  UI   http://127.0.0.1:${uiPort}\n  MCP  http://127.0.0.1:${mcpPort}/mcp`);
+      const hooksPort = Number(flags['hooks-port'] ?? 7072);
+      const hooksHost = String(flags['hooks-host'] ?? '127.0.0.1');
+      await startHooks(engine, hooksPort, hooksHost);
+      console.log(`VALOR running for ${engine.workspace}\n  UI     http://127.0.0.1:${uiPort}\n  MCP    http://127.0.0.1:${mcpPort}/mcp\n  Hooks  http://${hooksHost}:${hooksPort}/hooks/<listener>`);
       return;
     }
     case 'start': {
       const engine = await makeEngine(ws);
       const input = Object.fromEntries(Object.entries(sets).map(([k, v]) => [k, coerce(v)]));
-      const run = await engine.startGoal(pos[1], flags.as ? `person:${flags.as}` : 'runtime:loop', { input });
+      const run = await engine.startGoal(pos[1], flags.as ? `person:${flags.as}` : 'runtime:loop', { input, first: typeof flags.first === 'string' ? flags.first : undefined });
       console.log(run);
       break;
     }

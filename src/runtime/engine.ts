@@ -17,6 +17,7 @@ import { compilePlay } from '../compiler/compile.js';
 import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration } from '../util/ids.js';
+import { conditionsHold, decide, evalFacts } from './decide.js';
 
 export interface EngineOptions {
   workspaceDir: string;
@@ -124,17 +125,23 @@ export class Engine implements RuntimeContext {
   // ---- starting work --------------------------------------------------------
 
   /** Start a goal: a play run with the goal's play and inputs. */
-  async startGoal(goalId: string, by = 'runtime:loop', opts: { test?: boolean; input?: Record<string, unknown>; play?: Play } = {}): Promise<string> {
+  async startGoal(goalId: string, by = 'runtime:loop', opts: { test?: boolean; input?: Record<string, unknown>; play?: Play; first?: string } = {}): Promise<string> {
     const goal = this.ws.goals[goalId]?.def;
     if (!goal) throw new Error(`No goal ${goalId}`);
     if (goal.template) throw new Error(`${goalId} is a template: copy it and fill the blanks`);
     const play = opts.play ?? (goal.play ? this.ws.plays[goal.play]?.def : undefined);
     if (!play) throw new Error(`Goal ${goalId} has no play; start it with the planner`);
-    return this.startPlay(play, goalId, { ...goal.input, ...(opts.input ?? {}) }, by, opts.test);
+    return this.startPlay(play, goalId, { ...goal.input, ...(opts.input ?? {}) }, by, opts.test, undefined, opts.first);
   }
 
   /** Start a run of a given play version. */
-  async startPlay(play: Play, goal: string, input: Record<string, unknown>, by: string, test = false, trigger?: { listener: string; key: string }): Promise<string> {
+  async startPlay(play: Play, goal: string, input: Record<string, unknown>, by: string, test = false, trigger?: { listener: string; key: string }, first?: string): Promise<string> {
+    if (first) {
+      const id = first.includes(':') ? first.split(':')[1] : first;
+      const def = this.ws.agents[id]?.def;
+      if (!def) throw new Error(`No agent, person or service ${first}`);
+      first = `${def.kind}:${def.id}`;
+    }
     this.registerPlay(play);
     const full: Record<string, unknown> = {};
     for (const [k, spec] of Object.entries(play.inputs)) if (spec.default !== undefined) full[k] = spec.default;
@@ -145,7 +152,7 @@ export class Engine implements RuntimeContext {
       subject: playrun,
       writer: by,
       test,
-      body: { playrun, goal, play: play.id, playVersion: play.version, layer: this.ws.plays[play.id]?.layer, input: full, startedBy: by, trigger },
+      body: { playrun, goal, play: play.id, playVersion: play.version, layer: this.ws.plays[play.id]?.layer, input: full, startedBy: by, trigger, first },
     });
     return playrun;
   }
@@ -161,6 +168,14 @@ export class Engine implements RuntimeContext {
   }
 
   private readonly listenerPolledAt = new Map<string, number>();
+
+  /** A push from a listener's source: read it now instead of waiting for the next poll. */
+  async wake(listenerId: string): Promise<boolean> {
+    if (!this.ws.listeners[listenerId]?.def.enabled) return false;
+    this.listenerPolledAt.delete(listenerId);
+    await this.tick();
+    return true;
+  }
 
   /**
    * The listener runner: watch each enabled listener's source on its schedule
@@ -272,7 +287,14 @@ export class Engine implements RuntimeContext {
     const play = this.playOf(run);
     for (const step of play.steps) {
       const st = run.steps[step.id];
-      if (st?.status === 'done') continue;
+      if (st?.status === 'done' || st?.status === 'skipped') continue;
+      if (!st && step.when) {
+        const c = conditionsHold(step.when, this.runCtx(run, undefined));
+        if (!c.pass) {
+          await this.append({ type: 'playrun.step', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, step: step.id, status: 'skipped', reason: c.reason } });
+          return;
+        }
+      }
       if (st?.status === 'failed') {
         await this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, status: 'failed', reason: `step ${step.id} failed` } });
         return;
@@ -284,10 +306,15 @@ export class Engine implements RuntimeContext {
     await this.checkOutcomes(run, play);
   }
 
+  /** What templates in a step can read: the run's input, the current item, and earlier steps' outputs. */
+  private runCtx(run: PlayRunView, item: unknown): Record<string, unknown> {
+    return { ...run.input, input: run.input, item, steps: Object.fromEntries(Object.entries(run.steps).map(([k, v]) => [k, v.output])) };
+  }
+
   private async startStep(run: PlayRunView, play: Play, step: Step): Promise<void> {
     await this.append({ type: 'playrun.step', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, step: step.id, status: 'started' } });
     const items = this.stepItems(run, step);
-    const ctxFor = (item: unknown) => ({ ...run.input, input: run.input, item, steps: Object.fromEntries(Object.entries(run.steps).map(([k, v]) => [k, v.output])) });
+    const ctxFor = (item: unknown) => this.runCtx(run, item);
     const done = (output: unknown) =>
       this.append({ type: 'playrun.step', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, step: step.id, status: 'done', output } });
 
@@ -318,6 +345,10 @@ export class Engine implements RuntimeContext {
         return void (await done(rows));
       }
       case 'compute': {
+        if (step.fn === 'decide') {
+          const d = decide(step.table ?? [], evalFacts(step.facts ?? {}, ctxFor(undefined)));
+          return void (await done({ ...d.result, row: d.row, facts: d.facts }));
+        }
         const args = render(step.args, ctxFor(undefined)) as Record<string, unknown>;
         const from = args.from as unknown;
         let out: unknown;
@@ -382,17 +413,19 @@ export class Engine implements RuntimeContext {
     let pending = 0;
     for (const o of play.outcomes) {
       const after = run.steps[o.after_step];
+      if (after?.status !== 'done') continue; // a skipped step has no outcome to check
       const items = o.foreach_item && Array.isArray(after?.output) ? (after.output as unknown[]) : [after?.output];
       for (const [i, item] of items.entries()) {
         const key = o.foreach_item ? `${o.id}#${i}` : o.id;
         if (run.outcomes[key]) continue;
-        const ctx = { ...run.input, input: run.input, item };
+        const ctx = { ...this.runCtx(run, item) };
         const met = await this.verifier.checkOutcome(o.source, o.query, o.params, ctx);
-        const due = new Date(after.at).getTime() + parseDuration(o.within);
+        const within = render(o.within, this.runCtx(run, item));
+        const due = new Date(after.at).getTime() + parseDuration(within as string) + parseDuration(o.grace, 0);
         if (met) {
           await this.append({ type: 'outcome.observed', subject: run.id, writer: 'runtime:verifier', body: { playrun: run.id, outcome: key, met: true, detail: `${o.source}.${o.query} found it` } });
         } else if (this.now() >= due) {
-          await this.append({ type: 'outcome.observed', subject: run.id, writer: 'runtime:verifier', body: { playrun: run.id, outcome: key, met: false, detail: `not seen within ${o.within}` } });
+          await this.append({ type: 'outcome.observed', subject: run.id, writer: 'runtime:verifier', body: { playrun: run.id, outcome: key, met: false, detail: `not seen within ${within}${o.grace ? ` plus ${o.grace}` : ''}` } });
           if (o.on_miss) {
             const task = newId('task');
             await this.append({ type: 'task.created', subject: task, writer: 'runtime:loop', body: { task, playrun: run.id, goal: run.goal, step: `outcome:${key}`, kind: 'inbox', title: String(render(o.on_miss.inbox, ctx)), input: { input: run.input, item } } });
@@ -488,7 +521,13 @@ export class Engine implements RuntimeContext {
       .map((a) => a.def)
       .filter((a) => (a.handles.includes(stepId) || a.handles.includes('*')) && (want === 'any' || a.kind === want))
       .sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id))
-      .map((a) => `${a.kind}:${a.id}`);
+      .map((a) => `${a.kind}:${a.id}`)
+      .sort((a, b) => Number(b === this.firstFor(task)) - Number(a === this.firstFor(task)));
+  }
+
+  /** The actor a run asked to try first, if it handles this task's step. */
+  private firstFor(task: TaskView): string | undefined {
+    return task.playrun ? this.state.playruns[task.playrun]?.first : undefined;
   }
 
   private agentDef(actor: string) {

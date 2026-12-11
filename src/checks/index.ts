@@ -30,6 +30,26 @@ function asList(v: unknown): unknown[] | null {
   return Array.isArray(v) ? v : null;
 }
 const ok = (name: string, detail?: string): CheckResult => ({ name, pass: true, detail });
+
+/** Text compared word for word: spacing, line breaks, letter case and curly quotes do not count. */
+function flat(t: unknown): string {
+  return String(t ?? '')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/** Is a value written in a piece of text? Numbers as whole numbers ("7" matches "7 mm" or "7.0", not "17"); words with - and _ read as spaces. */
+export function valueInText(value: unknown, text: string): boolean {
+  if (typeof value === 'number' || (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim()))) {
+    const n = String(Number(value)).replace('.', '\\.');
+    return new RegExp(`(?<![\\d.])${n}(?:\\.0+)?(?!\\d|\\.\\d)`).test(text);
+  }
+  const words = (x: string) => x.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return words(text).includes(words(String(value)));
+}
 const bad = (name: string, detail: string): CheckResult => ({ name, pass: false, detail });
 
 export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'model'; run: Run }> = {
@@ -121,12 +141,46 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
     },
   },
   read_back: {
-    params: ['source', 'query', 'key'],
+    // fields: record path → the value it must have (for an action, filled from the approved parameters).
+    params: ['source', 'query', 'key', 'fields'],
     needs: 'source',
     run: async (s, work, ctx) => {
       const id = getPath(work, 'pointer.id') ?? getPath(work, (s.key as string) ?? 'id');
+      if (id === undefined || id === null || id === '') return bad('read_back', 'no pointer or id was handed in');
       const rows = await ctx.sources.query(s.source as string, s.query as string, { id });
-      return rows.length ? ok('read_back', `found ${id} in ${s.source}`) : bad('read_back', `${id} not found in ${s.source}`);
+      if (!rows.length) return bad('read_back', `${id} not found in ${s.source}`);
+      const off = Object.entries((s.fields as Record<string, unknown>) ?? {}).filter(([path, want]) => norm(getPath(rows[0], path)) !== norm(want));
+      if (off.length) return bad('read_back', `${id} in ${s.source} differs from what was approved: ${off.map(([p, w]) => `${p} is "${getPath(rows[0], p)}", expected "${w}"`).join('; ')}`);
+      return ok('read_back', `found ${id} in ${s.source}${s.fields ? ', matching what was approved' : ''}`);
+    },
+  },
+  quote_in_source: {
+    // Each item carries a quote; the quote must appear word for word in the source text and contain each named value.
+    params: ['path', 'quote', 'values', 'source', 'query', 'params', 'text', 'count_field'],
+    needs: 'source',
+    run: async (s, work, ctx) => {
+      const list = asList(getPath(work, s.path as string));
+      if (!list) return bad('quote_in_source', `${s.path} is not a list`);
+      if (s.count_field) {
+        const n = Number(getPath(work, s.count_field as string));
+        if (n !== list.length) return bad('quote_in_source', `${s.count_field} says ${n}, but ${list.length} item(s) were quoted`);
+      }
+      if (!list.length) return ok('quote_in_source', 'nothing to quote');
+      const rows = await ctx.sources.query(s.source as string, s.query as string, (s.params as Record<string, unknown>) ?? {});
+      if (!rows.length) return bad('quote_in_source', `the source document was not found in ${s.source}`);
+      const text = flat(getPath(rows[0], (s.text as string) ?? 'text'));
+      const quoteField = (s.quote as string) ?? 'quote';
+      for (const [i, el] of list.entries()) {
+        const quote = getPath(el, quoteField);
+        if (!quote || !String(quote).trim()) return bad('quote_in_source', `item ${i + 1}: no quote`);
+        if (!text.includes(flat(quote))) return bad('quote_in_source', `item ${i + 1}: "${String(quote).slice(0, 80)}" is not in the source`);
+        for (const f of (s.values as string[]) ?? []) {
+          const v = getPath(el, f);
+          if (v === undefined || v === null || v === '') return bad('quote_in_source', `item ${i + 1}: no ${f}`);
+          if (!valueInText(v, flat(quote))) return bad('quote_in_source', `item ${i + 1}: ${f} is ${v}, but the quote says "${String(quote).slice(0, 80)}"`);
+        }
+      }
+      return ok('quote_in_source', `${list.length} quote(s) found word for word, each containing its values`);
     },
   },
   rubric: {
@@ -145,7 +199,8 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
 export async function runChecks(specs: CheckSpec[], work: unknown, ctx: CheckContext): Promise<CheckResult[]> {
   const out: CheckResult[] = [];
   for (const raw of specs) {
-    const spec = render(raw, { ...ctx.input, input: ctx.input, item: ctx.item }) as Record<string, unknown>;
+    // The current item, when there is one, is {{item}}; otherwise an input called item stays readable.
+    const spec = render(raw, { ...ctx.input, input: ctx.input, ...(ctx.item !== undefined ? { item: ctx.item } : {}) }) as Record<string, unknown>;
     const def = CHECKS[String(spec.check)];
     if (!def) {
       out.push(bad(String(spec.check), 'unknown check'));

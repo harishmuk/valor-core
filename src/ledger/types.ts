@@ -30,12 +30,15 @@ export const bodySchemas = {
     startedBy: z.string(),
     /** When a listener started the run: which listener, and the item's dedupe key. */
     trigger: z.object({ listener: z.string(), key: z.string() }).optional(),
+    /** An actor to try first on the steps it handles (after that, the usual ranking applies). */
+    first: z.string().optional(),
   }),
   'playrun.step': z.object({
     playrun: z.string(),
     step: z.string(),
-    status: z.enum(['started', 'done', 'failed']),
+    status: z.enum(['started', 'done', 'failed', 'skipped']),
     output: z.unknown().optional(),
+    reason: z.string().optional(),
   }),
   'playrun.ended': z.object({
     playrun: z.string(),

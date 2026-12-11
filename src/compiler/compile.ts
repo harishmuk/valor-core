@@ -29,6 +29,13 @@ function stepRefs(play: Play): Set<string> {
   return new Set(play.steps.map((s) => s.id));
 }
 
+/** Step ids a value's templates read ({{steps.<id>...}}). */
+function readsSteps(value: unknown): string[] {
+  return [...JSON.stringify(value ?? null).matchAll(/\{\{\s*steps\.([\w-]+)/g)].map((m) => m[1]);
+}
+
+const DURATION = /^\d+(\.\d+)?\s*(ms|s|m|h|d)$/;
+
 /**
  * Check a play before it can run or be merged: every step is one the core
  * offers, required fields are filled, every check is known and its sources
@@ -50,6 +57,7 @@ export function compilePlay(ws: Workspace, play: Play): Diagnostic[] {
       const ref = step.foreach.split('.')[0];
       if (!before.has(ref)) err(step.id, `foreach refers to "${ref}", which is not an earlier step`);
     }
+    for (const ref of readsSteps(step.when)) if (!before.has(ref)) err(step.id, `its condition reads "${ref}", which is not an earlier step`);
     if (WAITS_ON_ACTOR.has(step.kind)) {
       const w = step as { chase_after?: unknown; give_up_after?: unknown };
       if (w.chase_after === undefined) err(step.id, 'a step that waits on an actor needs chase_after');
@@ -86,13 +94,27 @@ export function compilePlay(ws: Workspace, play: Play): Diagnostic[] {
     if ((step.kind === 'call_source' || step.kind === 'wait') && 'source' in step && step.source) {
       if (!ws.sources[step.source]) err(step.id, `source "${step.source}" does not exist`);
     }
-    if (step.kind === 'compute' && !['select', 'count', 'merge'].includes(step.fn)) err(step.id, `compute function "${step.fn}" is not in the core's step library`);
+    if (step.kind === 'compute' && !['select', 'count', 'merge', 'decide'].includes(step.fn)) err(step.id, `compute function "${step.fn}" is not in the core's step library`);
+    if (step.kind === 'compute' && step.fn === 'decide') {
+      const table = step.table ?? [];
+      const facts = new Set(Object.keys(step.facts ?? {}));
+      if (!table.length) err(step.id, 'decide needs a table');
+      else if (!table.at(-1)!.default) err(step.id, 'the last row of a decision table must be the default row (default: true), so every case gets an answer');
+      table.forEach((row, i) => {
+        if (row.default && i !== table.length - 1) err(step.id, `row ${i + 1} is a default row before the end: the rows after it can never match`);
+        if (!row.default && !Object.keys(row.when ?? {}).length) err(step.id, `row ${i + 1} has no conditions and is not the default row`);
+        for (const k of Object.keys(row.when ?? {})) if (!facts.has(k)) err(step.id, `row ${i + 1} reads "${k}", which is not one of its facts`);
+      });
+      for (const ref of readsSteps(step.facts)) if (!before.has(ref)) err(step.id, `a fact reads "${ref}", which is not an earlier step`);
+    }
     if (step.kind === 'wait' && step.for === 'time' && step.duration === undefined) err(step.id, 'a time wait needs a duration');
   }
 
   const ids = stepRefs(play);
   for (const o of play.outcomes) {
     if (!ids.has(o.after_step)) err(`outcome.${o.id}`, `after_step "${o.after_step}" is not a step`);
+    if (typeof o.within === 'string' && !DURATION.test(o.within.trim()) && !/\{\{/.test(o.within)) err(`outcome.${o.id}`, `within "${o.within}" is neither a duration nor a value read from a step`);
+    for (const ref of readsSteps(o.within)) if (!ids.has(ref)) err(`outcome.${o.id}`, `within reads "${ref}", which is not a step`);
     if (!ws.sources[o.source]) err(`outcome.${o.id}`, `source "${o.source}" does not exist`);
     else if (!ws.sources[o.source].def.queries[o.query]) err(`outcome.${o.id}`, `source "${o.source}" has no query "${o.query}"`);
   }

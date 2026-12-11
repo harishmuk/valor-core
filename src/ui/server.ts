@@ -5,6 +5,18 @@ import { compileWorkspace, compilePlay } from '../compiler/compile.js';
 import { RefusedError } from '../ledger/gatekeeper.js';
 import { badge, esc, json, page, time } from './html.js';
 import { Entry } from '../ledger/types.js';
+import { playFunnel } from '../runtime/funnel.js';
+import { Play } from '../defs/schemas.js';
+
+/** A decision table as a person reads it: one row per line, conditions then result. */
+function tableHtml(step: Play['steps'][number]): string {
+  if (step.kind !== 'compute' || step.fn !== 'decide' || !step.table) return '';
+  const facts = Object.keys(step.facts ?? {});
+  const show = (v: unknown) => (v && typeof v === 'object' ? Object.entries(v).map(([k, x]) => `${k} ${Array.isArray(x) ? x.join('/') : x}`).join(', ') : String(v));
+  const resultKeys = [...new Set(step.table.flatMap((r) => Object.keys(r.result)))].filter((k) => !/^(due_within|reason)$/.test(k)).slice(0, 3);
+  const rows = step.table.map((r, i) => `<tr><td>${i + 1}</td>${facts.map((f) => `<td>${r.default ? '<i>otherwise</i>' : r.when?.[f] !== undefined ? esc(show(r.when[f])) : '<span class="muted-text">any</span>'}</td>`).join('')}${resultKeys.map((k) => `<td>${esc(show(r.result[k] ?? ''))}</td>`).join('')}</tr>`).join('');
+  return `<h2>Decision table: ${esc(step.id)}</h2><table><tr><th>#</th>${facts.map((f) => `<th>${esc(f)}</th>`).join('')}${resultKeys.map((k) => `<th>→ ${esc(k)}</th>`).join('')}</tr>${rows}</table>`;
+}
 
 /** Optional parts that later build steps plug in (company updates, evals). */
 export interface UiExtensions {
@@ -207,10 +219,13 @@ es.onmessage = (ev) => { const tb = document.getElementById('rows'); tb.insertAd
       const p = engine.ws.plays[m[1]];
       if (!p) return send('Not found', 'Plays', '<h1>No such play</h1>');
       const diags = compilePlay(engine.ws, p.def).map((d) => `<div class="${d.severity === 'error' ? 'check-fail' : 'muted-text'}">${esc(d.where)}: ${esc(d.message)}</div>`).join('');
-      const steps = p.def.steps.map((st) => `<tr><td class="mono">${esc(st.id)}</td><td>${esc(st.kind)}</td><td>${esc(st.title)}</td><td>${st.foreach ? `for each <span class="mono">${esc(st.foreach)}</span>` : ''}</td><td>${st.kind === 'agent_task' ? st.done_checks.map((c) => `<div class="mono">${esc(c.check)}</div>`).join('') : st.kind === 'action' ? `<div class="mono">${esc(st.action)} → ${esc(st.verify.check)}</div>` : ''}</td></tr>`).join('');
+      const steps = p.def.steps.map((st) => `<tr><td class="mono">${esc(st.id)}</td><td>${esc(st.kind)}</td><td>${esc(st.title)}</td><td>${st.foreach ? `for each <span class="mono">${esc(st.foreach)}</span>` : ''}${st.when ? `<div class="muted-text">only when ${esc((Array.isArray(st.when) ? st.when : [st.when]).map((c) => `${String(c.value).replace(/[{}]/g, '')} is ${JSON.stringify(c.is)}`).join(' and '))}</div>` : ''}</td><td>${st.kind === 'agent_task' ? st.done_checks.map((c) => `<div class="mono">${esc(c.check)}</div>`).join('') : st.kind === 'action' ? `<div class="mono">${esc(st.action)} → ${esc(st.verify.check)}</div>` : ''}</td></tr>`).join('');
       const evals = engine.state.evals.filter((e) => e.play === p.def.id).slice(-30).reverse().map((e) => `<tr><td>${esc(e.version)}</td><td>${esc(e.case)}</td><td class="mono">${esc(e.actor)}</td><td>${e.score.toFixed(2)}</td><td>${esc(e.detail)}</td><td>${time(e.at)}</td></tr>`).join('');
       const extras = ext.playExtras ? await ext.playExtras(p.def.id) : '';
-      return send(p.def.title, 'Plays', `<h1>${esc(p.def.title)} <span class="muted-text">v${p.def.version}</span></h1><div class="card">Layer <b>${esc(p.layer)}</b>${p.def.origin ? ` · copy of <b>${esc(p.def.origin.layer)}</b> v${p.def.origin.version}` : ''} · <span class="mono">${esc(p.path)}</span>${diags ? `<div style="margin-top:6px">${diags}</div>` : '<div class="check-pass">compiles</div>'}</div><h2>Steps</h2><table><tr><th>Step</th><th>Kind</th><th>Title</th><th></th><th>Done checks</th></tr>${steps}</table>${extras}<h2>Eval scores</h2><table><tr><th>Version</th><th>Case</th><th>Actor</th><th>Score</th><th>Detail</th><th>At</th></tr>${evals || '<tr><td colspan=6 class="muted-text">No eval runs yet.</td></tr>'}</table>`);
+      const f = playFunnel(s, p.def, engine.now());
+      const funnel = `<h2>Funnel</h2><div class="card"><table><tr><th>Runs started</th><th>Finished</th>${f.steps.map((x) => `<th class="mono">${esc(x.id)}</th>`).join('')}${f.outcomes.map((o) => `<th>Outcome ${esc(o.id)}</th><th>Met this week</th>`).join('')}</tr><tr><td><b>${f.started}</b></td><td>${f.finished}</td>${f.steps.map((x) => `<td>${x.done}${x.skipped ? ` <span class="muted-text">(${x.skipped} skipped)</span>` : ''}${x.failed ? ` <span class="check-fail">${x.failed} failed</span>` : ''}</td>`).join('')}${f.outcomes.map((o) => `<td>${o.met} met${o.missed ? `, <span class="check-fail">${o.missed} missed</span>` : ''}</td><td><b>${o.metThisWeek}</b></td>`).join('')}</tr></table></div>`;
+      const tables = p.def.steps.map(tableHtml).join('');
+      return send(p.def.title, 'Plays', `<h1>${esc(p.def.title)} <span class="muted-text">v${p.def.version}</span></h1><div class="card">Layer <b>${esc(p.layer)}</b>${p.def.origin ? ` · copy of <b>${esc(p.def.origin.layer)}</b> v${p.def.origin.version}` : ''} · <span class="mono">${esc(p.path)}</span>${diags ? `<div style="margin-top:6px">${diags}</div>` : '<div class="check-pass">compiles</div>'}</div>${funnel}<h2>Steps</h2><table><tr><th>Step</th><th>Kind</th><th>Title</th><th></th><th>Done checks</th></tr>${steps}</table>${tables}${extras}<h2>Eval scores</h2><table><tr><th>Version</th><th>Case</th><th>Actor</th><th>Score</th><th>Detail</th><th>At</th></tr>${evals || '<tr><td colspan=6 class="muted-text">No eval runs yet.</td></tr>'}</table>`);
     }
 
     if (path.startsWith('/updates')) {

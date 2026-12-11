@@ -56,12 +56,13 @@ export interface PlayRunView {
   layer?: string;
   input: Record<string, unknown>;
   status: 'running' | 'done' | 'failed' | 'cancelled';
-  steps: Record<string, { status: 'started' | 'done' | 'failed'; output?: unknown; at: string }>;
+  steps: Record<string, { status: 'started' | 'done' | 'failed' | 'skipped'; output?: unknown; at: string; reason?: string }>;
   outcomes: Record<string, { met: boolean; detail?: string; at: string }>;
   startedAt: string;
   endedAt?: string;
   startedBy: string;
   trigger?: { listener: string; key: string };
+  first?: string;
   test: boolean;
 }
 
@@ -154,6 +155,7 @@ export function apply(s: State, e: Entry): State {
         startedAt: at,
         startedBy: b.startedBy,
         trigger: b.trigger,
+        first: b.first,
         test: e.test,
       };
       break;
@@ -161,7 +163,7 @@ export function apply(s: State, e: Entry): State {
     case 'playrun.step': {
       const b = e.body as Body<'playrun.step'>;
       const pr = s.playruns[b.playrun];
-      if (pr) pr.steps[b.step] = { status: b.status, output: b.output ?? pr.steps[b.step]?.output, at };
+      if (pr) pr.steps[b.step] = { status: b.status, output: b.output ?? pr.steps[b.step]?.output, at, reason: b.reason };
       break;
     }
     case 'playrun.ended': {

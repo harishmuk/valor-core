@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Source } from '../defs/schemas.js';
 import { Defined } from '../defs/loader.js';
-import { render } from '../util/template.js';
+import { getPath, render } from '../util/template.js';
 import { resolveSecret } from '../util/vault.js';
 
 /**
@@ -86,8 +86,85 @@ export class MailpitClient {
   }
 }
 
+/** Fill a FHIR search or read path, encoding each value for a URL. */
+function encodeDeep(v: unknown): unknown {
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return encodeURIComponent(String(v));
+  if (Array.isArray(v)) return v.map(encodeDeep);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encodeDeep(x)]));
+  return v;
+}
+
+/** Pick named fields from a resource. A path may end in "|base64" to decode an attachment, or "|join" to join a list. */
+export function pickFields(resource: Record<string, unknown>, fields: Record<string, string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, spec] of Object.entries(fields)) {
+    const [path, ...pipes] = spec.split('|').map((x) => x.trim());
+    let v = getPath(resource, path);
+    for (const p of pipes) {
+      if (p === 'base64' && typeof v === 'string') v = Buffer.from(v, 'base64').toString('utf8');
+      else if (p === 'join' && Array.isArray(v)) v = v.join(', ');
+      else if (p.startsWith('after:') && typeof v === 'string') v = v.slice(v.lastIndexOf(p.slice(6)) + p.length - 6);
+    }
+    out[name] = v;
+  }
+  return out;
+}
+
+/**
+ * FHIR R4 over HTTP, with the standard server-to-server sign-in (OAuth client
+ * credentials). Read-only: VALOR searches and reads; it never writes.
+ */
+export class FhirClient {
+  private token?: { value: string; until: number };
+  constructor(private readonly cfg: { base_url: string; token_url?: string; client_id?: string; client_secret?: string }) {}
+
+  private base(): string {
+    return resolveSecret(this.cfg.base_url).replace(/\/$/, '');
+  }
+
+  private async auth(): Promise<Record<string, string>> {
+    if (!this.cfg.client_id) return {};
+    if (this.token && this.token.until > Date.now() + 30_000) return { authorization: `Bearer ${this.token.value}` };
+    const tokenUrl = this.cfg.token_url ? resolveSecret(this.cfg.token_url) : `${new URL(this.base()).origin}/oauth2/token`;
+    const r = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'client_credentials', client_id: resolveSecret(this.cfg.client_id), client_secret: resolveSecret(this.cfg.client_secret ?? '') }),
+    });
+    if (!r.ok) throw new Error(`FHIR sign-in failed: HTTP ${r.status}`);
+    const j = (await r.json()) as { access_token: string; expires_in?: number };
+    this.token = { value: j.access_token, until: Date.now() + (j.expires_in ?? 300) * 1000 };
+    return { authorization: `Bearer ${j.access_token}` };
+  }
+
+  async get(path: string): Promise<{ status: number; body: Record<string, unknown> }> {
+    const url = /^https?:/.test(path) ? path : `${this.base()}/${path.replace(/^\//, '')}`;
+    const r = await fetch(url, { headers: { accept: 'application/fhir+json', ...(await this.auth()) } });
+    const body = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: r.status, body };
+  }
+
+  /** A read (Type/id) gives one resource or none; a search gives every match, following next links up to `pages`. */
+  async resources(path: string, pages = 10): Promise<Record<string, unknown>[]> {
+    const out: Record<string, unknown>[] = [];
+    let next: string | undefined = path;
+    for (let i = 0; next && i < pages; i++) {
+      const { status, body } = await this.get(next);
+      if (status === 404 || status === 410) return out;
+      if (status >= 400) throw new Error(`FHIR ${status} on ${next}`);
+      if (body.resourceType !== 'Bundle') return [body];
+      for (const e of (body.entry as { resource?: Record<string, unknown>; search?: { mode?: string } }[]) ?? []) {
+        if (e.resource && e.search?.mode !== 'include') out.push(e.resource);
+      }
+      next = ((body.link as { relation: string; url: string }[]) ?? []).find((l) => l.relation === 'next')?.url;
+    }
+    return out;
+  }
+}
+
 export class SourceRegistry implements Sources {
   private cache = new Map<string, Record<string, unknown>[]>();
+  private fhir = new Map<string, FhirClient>();
   constructor(
     private readonly defs: Record<string, Defined<Source>>,
     private readonly baseDir: string,
@@ -138,6 +215,16 @@ export class SourceRegistry implements Sources {
         if (!r.ok) throw new Error(`Source ${source}: HTTP ${r.status}`);
         const j = await r.json();
         return Array.isArray(j) ? j : [j];
+      }
+      case 'fhir': {
+        // A query is { search: "Type?param={{x}}" } or { read: "Type/{{id}}" }, with optional fields to pick.
+        const raw = s.queries[query] as { search?: string; read?: string; fields?: Record<string, string> };
+        const path = String(render(raw.search ?? raw.read ?? '', encodeDeep(params) as Record<string, unknown>));
+        if (/\{\{/.test(path)) return []; // a parameter was not given: nothing to look up
+        let client = this.fhir.get(source);
+        if (!client) this.fhir.set(source, (client = new FhirClient(s.config as never)));
+        const found = await client.resources(path);
+        return raw.fields ? found.map((r) => pickFields(r, raw.fields!)) : found;
       }
     }
   }

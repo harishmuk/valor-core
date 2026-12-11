@@ -104,7 +104,9 @@ export class Verifier {
       if (exact[0]) await this.ctx.append({ type: 'evidence.attached', subject: task.id, writer: 'runtime:verifier', test: task.test, body: { task: task.id, attempt: attempt.id, kind: 'sent_message', ref: exact[0].id } });
     } else {
       const sub = attempt.submissions.at(-1);
-      checks.push(...(await runChecks([step.verify], { pointer: sub?.pointer, ...((sub?.output as object) ?? {}) }, { input: {}, sources: this.ctx.sources })));
+      // The read-back compares the record with the approved parameters, not with what the actor says it did.
+      checks.push(...(await runChecks([step.verify], { pointer: sub?.pointer, ...((sub?.output as object) ?? {}) }, { input: { ...action.params, params: action.params }, sources: this.ctx.sources })));
+      if (sub?.pointer && checks.every((c) => c.pass)) await this.ctx.append({ type: 'evidence.attached', subject: task.id, writer: 'runtime:verifier', test: task.test, body: { task: task.id, attempt: attempt.id, kind: 'read_back', ref: `${sub.pointer.system}:${sub.pointer.id}` } });
     }
     const breach = await this.breachChecks(task, attempt);
     checks.push(...breach);

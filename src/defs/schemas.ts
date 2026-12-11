@@ -12,10 +12,38 @@ export const CheckSpec = z
   .catchall(z.unknown());
 export type CheckSpec = z.infer<typeof CheckSpec>;
 
+/** A comparison on a value: equals, in, ranges. Used by step conditions and decision tables. */
+export const Compare = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.null(),
+  z
+    .object({
+      equals: z.unknown().optional(),
+      not_equals: z.unknown().optional(),
+      in: z.array(z.unknown()).optional(),
+      not_in: z.array(z.unknown()).optional(),
+      gt: z.number().optional(),
+      gte: z.number().optional(),
+      lt: z.number().optional(),
+      lte: z.number().optional(),
+      exists: z.boolean().optional(),
+    })
+    .strict(),
+]);
+export type Compare = z.infer<typeof Compare>;
+
+/** A step condition: the value (usually "{{steps.x.field}}" or "{{input}}") compared as in a table row. */
+export const Condition = z.object({ value: z.unknown(), is: Compare });
+export type Condition = z.infer<typeof Condition>;
+
 const StepBase = z.object({
   id: z.string().regex(/^[a-z0-9_-]+$/),
   title: z.string(),
   foreach: z.string().optional(),
+  /** Run the step only when every condition holds; otherwise it is recorded as skipped. */
+  when: z.union([Condition, z.array(Condition)]).optional(),
 });
 
 const Waits = {
@@ -57,11 +85,34 @@ export const CallSourceStep = StepBase.extend({
   params: Json.default({}),
 });
 
+/** A row of a decision table: conditions on facts, and the result when they all hold. The last row is the default. */
+export const DecisionRow = z.object({
+  when: z.record(z.string(), Compare).optional(),
+  default: z.boolean().optional(),
+  result: Json,
+  note: z.string().optional(),
+});
+export type DecisionRow = z.infer<typeof DecisionRow>;
+
+/** A fact for a decision: a value or template, or a summary of a list (max, min, count, any). */
+export const Fact = z.union([
+  z.object({ from: z.unknown(), max: z.string() }).strict(),
+  z.object({ from: z.unknown(), min: z.string() }).strict(),
+  z.object({ from: z.unknown(), count: z.literal(true) }).strict(),
+  z.object({ from: z.unknown(), any: z.record(z.string(), Compare) }).strict(),
+  z.unknown(),
+]);
+
 export const ComputeStep = StepBase.extend({
   kind: z.literal('compute'),
-  fn: z.string(),
+  fn: z.string(), // select, count, merge, decide
   args: Json.default({}),
+  /** decide: the facts the table reads, by name. */
+  facts: z.record(z.string(), Fact).optional(),
+  /** decide: rows read in order; the first that matches wins. */
+  table: z.array(DecisionRow).optional(),
 });
+export type ComputeStep = z.infer<typeof ComputeStep>;
 
 export const WaitStep = StepBase.extend({
   kind: z.literal('wait'),
@@ -90,7 +141,10 @@ export const STEP_KINDS = ['agent_task', 'action', 'call_source', 'compute', 'wa
 export const Outcome = z.object({
   id: z.string(),
   after_step: z.string(),
-  within: Duration,
+  /** A duration, or a template that reads one from an earlier step (for example a decision's due window). */
+  within: z.union([Duration, z.string()]),
+  /** Extra time after the window before the outcome counts as missed. */
+  grace: Duration.optional(),
   source: z.string(),
   query: z.string(),
   params: Json.default({}),
@@ -173,7 +227,7 @@ export type Agent = z.infer<typeof Agent>;
 
 export const Source = z.object({
   id: z.string(),
-  connector: z.enum(['file', 'mailpit', 'http']),
+  connector: z.enum(['file', 'mailpit', 'http', 'fhir']),
   config: Json.default({}),
   queries: z.record(z.string(), Json).default({}),
 });
@@ -186,6 +240,8 @@ export const Listener = z.object({
   params: Json.default({}),
   every: Duration.default('1m'),
   dedupe_key: z.string().default('id'),
+  /** Woken by a webhook at /hooks/<id> (with this bearer secret) as well as on its schedule. */
+  push: z.object({ secret: z.string() }).optional(),
   start: z.object({ goal: z.string(), input_from_item: z.record(z.string(), z.string()).default({}) }),
   enabled: z.boolean().default(true),
 });

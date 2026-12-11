@@ -23,3 +23,21 @@ export async function testLedger(authz?: Authz, clock = new Clock()) {
 export function openAuthz(people = ['owner']): Authz {
   return { personMay: (_ws, person) => people.includes(person) };
 }
+
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+/**
+ * A throwaway copy of the example company and customer repos, side by side as
+ * in the real layout, so tests can change files and commit freely.
+ */
+export function exampleWorkspace(): { root: string; company: string; customer: string; cleanup: () => void } {
+  const root = mkdtempSync(join(tmpdir(), 'valor-'));
+  const company = join(root, 'valor-example-company');
+  const customer = join(root, 'valor-example-customer');
+  const filter = (src: string) => !src.includes('/.git');
+  cpSync('/home/claude/valor-example-company', company, { recursive: true, filter });
+  cpSync('/home/claude/valor-example-customer', customer, { recursive: true, filter });
+  return { root, company, customer, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}

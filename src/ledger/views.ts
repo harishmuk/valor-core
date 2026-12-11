@@ -261,7 +261,6 @@ export function apply(s: State, e: Entry): State {
         if (b.status === 'passed') c.passed += 1;
         if (b.status === 'failed') c.failed += 1;
         if (b.status === 'timed_out' || b.status === 'abandoned') c.timedOut += 1;
-        if (b.status === 'breach') c.breaches += 1;
       }
       touch(s, b.task, at);
       break;
@@ -269,7 +268,10 @@ export function apply(s: State, e: Entry): State {
     case 'verdict.recorded': {
       const b = e.body as Body<'verdict.recorded'>;
       const a = s.attempts[b.attempt];
-      if (a) a.verdicts.push(b);
+      if (a) {
+        a.verdicts.push(b);
+        if (b.breach) card(s, a.actor).breaches += 1;
+      }
       touch(s, b.task, at);
       break;
     }

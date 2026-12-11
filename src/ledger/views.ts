@@ -17,6 +17,7 @@ export interface AttemptView {
   chases: number;
   handoff?: string;
   endReason?: string;
+  startedSeq: number;
 }
 
 export interface TaskView {
@@ -35,9 +36,13 @@ export interface TaskView {
   lastActivityAt: string;
   output?: unknown;
   closeReason?: string;
-  pendingAction?: { action: Action; hash: string; attempt?: string; note?: string };
+  pendingAction?: { action: Action; hash: string; attempt?: string; note?: string; guard?: string };
   goAhead?: { hash: string; attempt?: string; at: string };
-  approvals: Body<'approval.given'>[];
+  approvals: (Body<'approval.given'> & { by: string; seq: number; at: string })[];
+  /** seq of the entry that last changed this task's status; approvals after it are still to act on. */
+  statusSeq: number;
+  /** seq of the last reopen; attempts before it no longer count against an actor. */
+  reopenedSeq: number;
   notes: { at: string; writer: string; kind: string; note?: string }[];
   test: boolean;
 }
@@ -98,6 +103,7 @@ export interface State {
   corrections: (Body<'correction.made'> & { by: string; at: string; seq: number })[];
   evals: (Body<'eval.scored'> & { at: string; seq: number })[];
   refusals: (Body<'write.refused'> & { at: string; seq: number })[];
+  evidence: (Body<'evidence.attached'> & { at: string; writer: string })[];
 }
 
 export function emptyState(): State {
@@ -113,6 +119,7 @@ export function emptyState(): State {
     corrections: [],
     evals: [],
     refusals: [],
+    evidence: [],
   };
 }
 
@@ -182,6 +189,8 @@ export function apply(s: State, e: Entry): State {
         lastActivityAt: at,
         approvals: [],
         notes: [],
+        statusSeq: e.seq,
+        reopenedSeq: 0,
         test: e.test,
       };
       break;
@@ -198,15 +207,23 @@ export function apply(s: State, e: Entry): State {
       }
       if (b.kind === 'awaiting_approval' && b.action && b.actionHash) {
         t.status = 'awaiting_approval';
-        t.pendingAction = { action: b.action, hash: b.actionHash, attempt: b.attempt, note: b.note };
+        t.pendingAction = { action: b.action, hash: b.actionHash, attempt: b.attempt, note: b.note, guard: b.guard };
+        t.statusSeq = e.seq;
       } else if (b.kind === 'go_ahead' && b.actionHash) {
         t.status = 'open';
         t.goAhead = { hash: b.actionHash, attempt: b.attempt, at };
+        if (b.action && !t.pendingAction) t.pendingAction = { action: b.action, hash: b.actionHash };
+        t.statusSeq = e.seq;
       } else if (b.kind === 'rejected') {
         t.status = 'open';
-        t.pendingAction = undefined;
+        t.statusSeq = e.seq;
       } else if (b.kind === 'escalated') {
         t.status = 'escalated';
+        t.statusSeq = e.seq;
+      } else if (b.kind === 'reopened') {
+        t.status = 'open';
+        t.statusSeq = e.seq;
+        t.reopenedSeq = e.seq;
       }
       break;
     }
@@ -234,6 +251,7 @@ export function apply(s: State, e: Entry): State {
         verdicts: [],
         chases: 0,
         handoff: b.handoff,
+        startedSeq: e.seq,
       };
       s.tasks[b.task]?.attempts.push(b.attempt);
       touch(s, b.task, at);
@@ -278,7 +296,7 @@ export function apply(s: State, e: Entry): State {
     case 'approval.given': {
       const b = e.body as Body<'approval.given'>;
       s.approvals.push({ ...b, by: e.writer, at, seq: e.seq });
-      if (b.task && s.tasks[b.task]) s.tasks[b.task].approvals.push(b);
+      if (b.task && s.tasks[b.task]) s.tasks[b.task].approvals.push({ ...b, by: e.writer, at, seq: e.seq });
       break;
     }
     case 'outcome.observed': {
@@ -308,9 +326,12 @@ export function apply(s: State, e: Entry): State {
       if (['agent', 'service', 'person'].includes(b.attemptedBy.split(':')[0])) card(s, b.attemptedBy).refusals += 1;
       break;
     }
-    case 'evidence.attached':
-      touch(s, (e.body as Body<'evidence.attached'>).task, at);
+    case 'evidence.attached': {
+      const b = e.body as Body<'evidence.attached'>;
+      s.evidence.push({ ...b, at, writer: e.writer });
+      touch(s, b.task, at);
       break;
+    }
   }
   return s;
 }

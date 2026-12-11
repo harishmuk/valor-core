@@ -52,8 +52,9 @@ export const bodySchemas = {
   }),
   'task.progress': z.object({
     task: z.string(),
-    kind: z.enum(['note', 'need', 'chase', 'awaiting_approval', 'go_ahead', 'escalated', 'handoff', 'rejected']),
+    kind: z.enum(['note', 'need', 'chase', 'awaiting_approval', 'go_ahead', 'escalated', 'handoff', 'rejected', 'reopened']),
     attempt: z.string().optional(),
+    guard: z.string().optional(),
     note: z.string().optional(),
     action: ActionSchema.optional(),
     actionHash: z.string().optional(),

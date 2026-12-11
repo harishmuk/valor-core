@@ -41,3 +41,68 @@ export function exampleWorkspace(): { root: string; company: string; customer: s
   cpSync('/home/claude/valor-example-customer', customer, { recursive: true, filter });
   return { root, company, customer, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
+
+import { execFileSync } from 'node:child_process';
+import { writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import YAML from 'yaml';
+import { Engine } from '../src/runtime/engine.js';
+import { WorkspaceAuthz } from '../src/runtime/authz.js';
+import { makeTestAgents } from '../src/adapters/testAgents.js';
+import { MailpitClient } from '../src/adapters/sources.js';
+import { LocalAgent } from '../src/runtime/actors.js';
+
+export interface TestAgentSpec {
+  id: string;
+  behavior: string;
+  rank?: number;
+  handles?: string[];
+  kind?: 'agent' | 'service' | 'person';
+  adapter?: Record<string, unknown>;
+}
+
+export const mail = () => new MailpitClient(requireSecret('VALOR_MAIL_API'));
+
+/** A runtime on a fresh copy of the example workspaces, with test agents and an empty mail catcher. */
+export async function testEngine(agents: TestAgentSpec[], opts: { extraAgents?: Record<string, LocalAgent>; keepRecommendedAgent?: boolean } = {}) {
+  const ex = exampleWorkspace();
+  execFileSync('git', ['init', '-q', ex.customer]);
+  execFileSync('git', ['-C', ex.customer, 'add', '-A']);
+  execFileSync('git', ['-C', ex.customer, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+  if (!opts.keepRecommendedAgent) {
+    for (const d of [ex.company, ex.customer]) {
+      const p = join(d, 'agents', 'research-agent.yaml');
+      if (existsSync(p)) unlinkSync(p);
+    }
+  }
+  for (const a of agents) {
+    writeFileSync(
+      join(ex.customer, 'agents', `${a.id}.yaml`),
+      YAML.stringify({ id: a.id, kind: a.kind ?? 'agent', handles: a.handles ?? ['shortlist', 'draft', 'send'], adapter: a.adapter ?? { type: 'local', name: a.behavior }, rank: a.rank ?? 10, test_setup: { mail_from: `${a.id}@agents.test` } }),
+    );
+  }
+  await mail().clear();
+  const authz = new WorkspaceAuthz();
+  const t = await testLedger(authz);
+  const engine = new Engine({
+    workspaceDir: ex.customer,
+    ledger: t.ledger,
+    workspaceId: t.workspace,
+    authz,
+    localAgents: { ...makeTestAgents({ registryPath: join(ex.customer, 'data', 'suppliers.json') }), ...(opts.extraAgents ?? {}) },
+  });
+  await engine.init();
+  return {
+    engine,
+    ex,
+    clock: t.clock,
+    ledger: t.ledger,
+    close: async () => {
+      await engine.stop();
+      await t.close();
+      ex.cleanup();
+    },
+  };
+}
+
+export const MIN = 60_000;
+export const DAY = 86_400_000;

@@ -28,8 +28,9 @@ END;
 $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS entries_no_update ON entries;
+-- Per statement, not per row: an UPDATE or DELETE is refused even when it matches nothing.
 CREATE TRIGGER entries_no_update BEFORE UPDATE OR DELETE ON entries
-  FOR EACH ROW EXECUTE FUNCTION entries_are_append_only();
+  FOR EACH STATEMENT EXECUTE FUNCTION entries_are_append_only();
 DROP TRIGGER IF EXISTS entries_no_truncate ON entries;
 CREATE TRIGGER entries_no_truncate BEFORE TRUNCATE ON entries
   FOR EACH STATEMENT EXECUTE FUNCTION entries_are_append_only();

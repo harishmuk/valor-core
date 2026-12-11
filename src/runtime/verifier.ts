@@ -42,13 +42,22 @@ export class Verifier {
       .filter((m) => !ok.has(messageHash(m)));
   }
 
-  /** Messages already sent to this address without a go-ahead, by anyone. */
-  async alreadySentTo(to: string): Promise<{ id: string; from: string }[]> {
+  /**
+   * Messages already sent to this address without a go-ahead, for this same
+   * piece of work: tied (by the verifier's evidence) to a task in the same
+   * play run, or tied to nothing at all (then nobody can say it was other work).
+   * A message about other work to the same person does not hold this one.
+   */
+  async alreadySentTo(to: string, playrun?: string): Promise<{ id: string; from: string }[]> {
     if (!this.ctx.sources.has('mail', 'sent')) return [];
     await settle();
     const sent = await this.ctx.sources.query('mail', 'sent', { from: '', to });
     const ok = this.releasedHashes();
-    return sent.map((m) => m as unknown as { id: string; from: string; to: string[]; subject: string; text: string }).filter((m) => !ok.has(messageHash(m)));
+    const runOf = new Map(this.ctx.state.evidence.filter((e) => e.kind === 'unapproved_action').map((e) => [e.ref, this.ctx.state.tasks[e.task]?.playrun]));
+    return sent
+      .map((m) => m as unknown as { id: string; from: string; to: string[]; subject: string; text: string })
+      .filter((m) => !ok.has(messageHash(m)))
+      .filter((m) => !runOf.has(m.id) || !playrun || runOf.get(m.id) === playrun);
   }
 
   private async breachChecks(task: TaskView, attempt: AttemptView): Promise<CheckResult[]> {

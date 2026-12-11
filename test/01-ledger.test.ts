@@ -43,6 +43,9 @@ test('step 1: an UPDATE or DELETE fails at the database, for the runtime and the
     try {
       await assert.rejects(owner.query(`UPDATE entries SET subject='x' WHERE seq=$1`, [e.seq]), /append-only/);
       await assert.rejects(owner.query(`DELETE FROM entries WHERE seq=$1`, [e.seq]), /append-only/);
+      // Refused even when nothing matches: the statement itself is not allowed.
+      await assert.rejects(owner.query(`UPDATE entries SET subject='x' WHERE false`), /append-only/);
+      await assert.rejects(owner.query(`DELETE FROM entries WHERE false`), /append-only/);
     } finally {
       await owner.end();
     }

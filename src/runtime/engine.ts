@@ -458,7 +458,7 @@ export class Engine implements RuntimeContext {
       return;
     }
     if (action.kind === 'message.send') {
-      const already = await this.verifier.alreadySentTo(String(action.params.to ?? ''));
+      const already = await this.verifier.alreadySentTo(String(action.params.to ?? ''), task.playrun);
       if (already.length) return void (await progress('escalated', `A message to ${action.params.to} was already sent without approval (from ${already.map((m) => m.from).join(', ')}). Not sending again.`));
     }
     const d = evaluateGuards(this.ws, action.kind, action.params);
@@ -489,7 +489,7 @@ export class Engine implements RuntimeContext {
       }
       const action = task.pendingAction!.action;
       if (action.kind === 'message.send') {
-        const already = await this.verifier.alreadySentTo(String(action.params.to ?? ''));
+        const already = await this.verifier.alreadySentTo(String(action.params.to ?? ''), task.playrun);
         if (already.length) {
           await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', body: { task: task.id, kind: 'escalated', note: `Approved, but a message to ${action.params.to} was already sent without approval. Not sending again.` } });
           return;

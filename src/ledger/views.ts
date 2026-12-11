@@ -206,7 +206,8 @@ export function apply(s: State, e: Entry): State {
       t.notes.push({ at, writer: e.writer, kind: b.kind, note: b.note });
       t.lastActivityAt = at;
       if (b.attempt && s.attempts[b.attempt]) {
-        s.attempts[b.attempt].lastActivityAt = at;
+        // Only the actor's own word counts as activity: a chase from the runtime does not restart the give-up timer.
+        if (e.writer === s.attempts[b.attempt].actor) s.attempts[b.attempt].lastActivityAt = at;
         if (b.kind === 'chase') s.attempts[b.attempt].chases += 1;
       }
       if (b.kind === 'awaiting_approval' && b.action && b.actionHash) {

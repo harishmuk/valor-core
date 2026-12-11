@@ -122,6 +122,7 @@ test('step conditions, decide, outcome windows from a result, and pointers from 
     assert.equal(att.submissions[0].pointer?.id, 'ORD-1');
     assert.match(att.verdicts[0].checks[0].detail!, /found ORD-1 in orders, matching what was approved/);
     assert.ok(engine.state.evidence.some((e) => e.kind === 'read_back' && e.ref === 'orders:ORD-1'));
+    assert.equal((r.steps.order.output as { pointer: { id: string } }).pointer.id, 'ORD-1', 'the step output keeps the pointer for outcomes to follow');
 
     // The window comes from the decision (30d) plus 5d grace: still pending at 34 days, missed after 35.
     h.clock.advance(34 * DAY);
@@ -361,6 +362,14 @@ test('push listeners: a webhook wakes the listener now; a wrong secret is refuse
   try {
     const { engine, ex } = h;
     writeFile(join(ex.customer, 'listeners', 'new-request.yaml'), YAML.stringify({ id: 'new-request', source: 'requests', query: 'open', every: '1h', dedupe_key: 'id', push: { secret: 'secret://TEST_HOOK_SECRET' }, start: { goal: 'q1-boxes', input_from_item: { category: 'category' } }, enabled: true }));
+    engine.reloadDefinitions();
+    assert.deepEqual(compileWorkspace(engine.ws).errors, []);
+    // A required input is filled by the listener that starts the goal; without that listener, it is missing.
+    writeFile(join(ex.customer, 'plays', 'needs-id', 'PLAY.md'), '---\nid: needs-id\nversion: 1\ntitle: Needs an id\ninputs:\n  id: { type: string, required: true }\nsteps:\n  - { id: look, kind: call_source, title: Look, source: requests, query: open }\n---\n');
+    writeFile(join(ex.customer, 'goals', 'by-item', 'GOAL.md'), '---\nid: by-item\ntitle: One per item\nowner: dana\nplay: needs-id\n---\n');
+    engine.reloadDefinitions();
+    assert.match(compileWorkspace(engine.ws).errors.map((e) => e.message).join(), /missing required input "id"/);
+    writeFile(join(ex.customer, 'listeners', 'by-item.yaml'), YAML.stringify({ id: 'by-item', source: 'requests', query: 'open', start: { goal: 'by-item', input_from_item: { id: 'id' } }, enabled: false }));
     engine.reloadDefinitions();
     assert.deepEqual(compileWorkspace(engine.ws).errors, []);
     await engine.tick();

@@ -35,6 +35,8 @@ export interface EngineOptions {
   /** The Claude Managed Agents API (a fake in tests); created from the vault's key when first needed. */
   managedApi?: ManagedApi;
   managedPollMs?: number;
+  /** The actor that scores eval cases when none is named (for example a fast stand-in during a live review). */
+  evalActor?: string;
 }
 
 const CLOSED = new Set(['done', 'failed', 'cancelled']);
@@ -62,9 +64,11 @@ export class Engine implements RuntimeContext {
   private timer?: NodeJS.Timeout;
   private stopListening?: () => Promise<void>;
   readonly errors: string[] = [];
+  readonly evalActor?: string;
 
   constructor(private readonly opts: EngineOptions) {
     this.ledger = opts.ledger;
+    this.evalActor = opts.evalActor;
     this.ws = this.load();
     this.workspace = opts.workspaceId ?? this.ws.name;
     this.sources = opts.sources ?? new SourceRegistry(this.ws.sources, this.ws.dir);
@@ -561,7 +565,8 @@ export class Engine implements RuntimeContext {
         if (result.pass) {
           const sub = current.submissions.at(-1)!;
           let output = sub.pointer ? { ...((sub.output as object) ?? {}), pointer: sub.pointer } : sub.output;
-          if (task.kind === 'action') output = { ...(task.pendingAction?.action.params ?? {}), done: true };
+          // An action's output is what was approved, plus where it now lives when a service wrote it somewhere.
+          if (task.kind === 'action') output = { ...(task.pendingAction?.action.params ?? {}), done: true, ...(sub.pointer ? { pointer: sub.pointer } : {}) };
           if (step?.kind === 'agent_task' && step.output.type === 'record') {
             const record = await this.records.write(task, step, output);
             output = { ...(output as object), record };

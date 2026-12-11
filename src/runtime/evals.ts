@@ -64,7 +64,7 @@ export async function runEvals(engine: Engine, play: Play, opts: { label?: strin
       .map((a) => a.def)
       .filter((a) => a.handles.includes(step.id) || a.handles.includes('*'))
       .sort((a, b) => a.rank - b.rank);
-    const actor = opts.actor ?? (candidates[0] ? `${candidates[0].kind}:${candidates[0].id}` : '');
+    const actor = opts.actor ?? engine.evalActor ?? (candidates[0] ? `${candidates[0].kind}:${candidates[0].id}` : '');
     engine.actorOverride.set(run, actor);
     await engine.runUntilIdle();
     const task = Object.values(engine.state.tasks).find((t) => t.playrun === run && t.step === step.id);

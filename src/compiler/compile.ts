@@ -168,7 +168,9 @@ export function compileWorkspace(ws: Workspace): CompileResult {
     if (d.play && !ws.plays[d.play]) all.push({ severity: 'error', where: `goal.${d.id}`, message: `play "${d.play}" does not exist` });
     if (d.play && ws.plays[d.play]) {
       for (const [name, spec] of Object.entries(ws.plays[d.play].def.inputs)) {
-        if (spec.required && d.input[name] === undefined && spec.default === undefined) all.push({ severity: 'error', where: `goal.${d.id}`, message: `missing required input "${name}"` });
+        // A listener that starts this goal can fill an input from each item it finds.
+        const fromListener = Object.values(ws.listeners).some((l) => l.def.start.goal === d.id && name in l.def.start.input_from_item);
+        if (spec.required && d.input[name] === undefined && spec.default === undefined && !fromListener) all.push({ severity: 'error', where: `goal.${d.id}`, message: `missing required input "${name}"` });
       }
     }
     if (!d.play && !d.done_when.length) all.push({ severity: 'error', where: `goal.${d.id}`, message: 'a goal without a play needs done_when checks' });

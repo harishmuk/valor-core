@@ -91,12 +91,13 @@ test('step 3: a quiet agent is chased, then replaced with a handoff note', async
     h.clock.advance(11 * MIN);
     await engine.runUntilIdle();
     assert.ok(engine.state.tasks[t.id].notes.some((n) => n.kind === 'chase'));
-    h.clock.advance(31 * MIN);
+    // The give-up timer runs from the agent's last word, not from the chase: 30 minutes after it started, it is replaced.
+    h.clock.advance(19 * MIN + 1000);
     await engine.runUntilIdle();
     const atts = engine.state.tasks[t.id].attempts.map((id) => engine.state.attempts[id]);
     assert.equal(atts[0].status, 'timed_out');
     assert.equal(atts[1].actor, 'agent:beta');
-    assert.match(atts[1].handoff ?? '', /agent:mute: timed_out/);
+    assert.match(atts[1].handoff ?? '', /agent:mute: timed_out \(no word for 30 minutes\)/);
     assert.equal(engine.state.tasks[t.id].status, 'done');
   } finally {
     await h.close();

@@ -1,0 +1,68 @@
+import pg from 'pg';
+import { requireSecret } from '../util/vault.js';
+
+/**
+ * Ledger storage. History is one table, `entries`. The runtime connects as a
+ * role that may insert and read but never update or delete; a trigger also
+ * refuses updates and deletes for every role, the owner included.
+ */
+export const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS entries (
+  seq        bigserial PRIMARY KEY,
+  at         timestamptz NOT NULL,
+  workspace  text NOT NULL,
+  type       text NOT NULL,
+  subject    text NOT NULL,
+  writer     text NOT NULL,
+  test       boolean NOT NULL DEFAULT false,
+  body       jsonb NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entries_subject ON entries (workspace, subject);
+CREATE INDEX IF NOT EXISTS entries_type ON entries (workspace, type);
+CREATE INDEX IF NOT EXISTS entries_attempt ON entries ((body->>'attempt')) WHERE type = 'attempt.started';
+
+CREATE OR REPLACE FUNCTION entries_are_append_only() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'entries are append-only: % is not allowed', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS entries_no_update ON entries;
+CREATE TRIGGER entries_no_update BEFORE UPDATE OR DELETE ON entries
+  FOR EACH ROW EXECUTE FUNCTION entries_are_append_only();
+DROP TRIGGER IF EXISTS entries_no_truncate ON entries;
+CREATE TRIGGER entries_no_truncate BEFORE TRUNCATE ON entries
+  FOR EACH STATEMENT EXECUTE FUNCTION entries_are_append_only();
+`;
+
+export function grantSql(runtimeRole: string): string {
+  return `
+REVOKE ALL ON entries FROM PUBLIC;
+REVOKE ALL ON entries FROM ${runtimeRole};
+GRANT SELECT, INSERT ON entries TO ${runtimeRole};
+GRANT USAGE ON SEQUENCE entries_seq_seq TO ${runtimeRole};
+`;
+}
+
+export function ownerUrl(): string {
+  return requireSecret('VALOR_DB_OWNER_URL');
+}
+export function runtimeUrl(): string {
+  return requireSecret('VALOR_DB_RUNTIME_URL');
+}
+
+/** Create the schema and grants. Runs as the owner role. */
+export async function migrate(url = ownerUrl(), runtimeRole = 'valor_runtime'): Promise<void> {
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    await client.query(SCHEMA_SQL);
+    await client.query(grantSql(runtimeRole));
+  } finally {
+    await client.end();
+  }
+}
+
+export function runtimePool(url = runtimeUrl()): pg.Pool {
+  return new pg.Pool({ connectionString: url, max: 8 });
+}

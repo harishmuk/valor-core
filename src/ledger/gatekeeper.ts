@@ -1,0 +1,223 @@
+import pg from 'pg';
+import { bodySchemas, ENTRY_TYPES, Entry, EntryType, NewEntry, writerKind } from './types.js';
+import { Clock } from '../util/clock.js';
+
+/** What the gatekeeper needs to know about people: whether one may do something. */
+export interface Authz {
+  /** permission: approve:<guard>, approve:plans, approve:definitions, approve:escalations, review, correct */
+  personMay(workspace: string, person: string, permission: string): boolean;
+}
+
+export class RefusedError extends Error {
+  constructor(public readonly reason: string, public readonly entry: NewEntry) {
+    super(`Refused ${entry.type} by ${entry.writer}: ${reason}`);
+  }
+}
+
+const RUNTIME_WRITERS: Partial<Record<EntryType, string[]>> = {
+  'playrun.started': ['runtime:loop', 'runtime:listeners', 'runtime:evals'],
+  'playrun.step': ['runtime:loop'],
+  'playrun.ended': ['runtime:loop'],
+  'task.created': ['runtime:loop'],
+  'task.progress': ['runtime:loop'],
+  'task.closed': ['runtime:loop'],
+  'attempt.started': ['runtime:loop'],
+  'attempt.ended': ['runtime:loop'],
+  'evidence.attached': ['runtime:verifier'],
+  'verdict.recorded': ['runtime:verifier'],
+  'outcome.observed': ['runtime:verifier'],
+  'record.written': ['runtime:records'],
+  'eval.scored': ['runtime:evals'],
+  'write.refused': ['gatekeeper'],
+};
+
+function approvalPermission(body: { target: string; guard?: string }): string {
+  switch (body.target) {
+    case 'action':
+      return `approve:${body.guard ?? '*'}`;
+    case 'plan':
+      return 'approve:plans';
+    case 'escalation':
+      return 'approve:escalations';
+    default:
+      return 'approve:definitions';
+  }
+}
+
+/**
+ * The ledger: the only way to write history. Every write is checked for shape
+ * and for whether this writer may write it, then appended, in one transaction.
+ * A refused write is itself recorded (as write.refused), so an actor that
+ * tries to grade its own work shows up in the history.
+ */
+export class Ledger {
+  constructor(
+    public readonly pool: pg.Pool,
+    private readonly authz: Authz,
+    public readonly clock: Clock = new Clock(),
+  ) {}
+
+  async append<T extends EntryType>(e: NewEntry<T>): Promise<Entry<T>> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const reason = await this.check(client, e);
+      if (reason) {
+        await client.query('ROLLBACK');
+        await this.recordRefusal(e, reason);
+        throw new RefusedError(reason, e);
+      }
+      const entry = await this.insert(client, e);
+      await client.query('COMMIT');
+      return entry as Entry<T>;
+    } catch (err) {
+      if (!(err instanceof RefusedError)) await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async insert(client: pg.PoolClient, e: NewEntry): Promise<Entry> {
+    const at = this.clock.now();
+    const res = await client.query(
+      `INSERT INTO entries (at, workspace, type, subject, writer, test, body)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING seq`,
+      [at, e.workspace, e.type, e.subject, e.writer, e.test ?? false, JSON.stringify(e.body)],
+    );
+    const seq = Number(res.rows[0].seq);
+    await client.query(`SELECT pg_notify('valor_entries', $1)`, [`${e.workspace}:${seq}`]);
+    return { seq, at, workspace: e.workspace, type: e.type, subject: e.subject, writer: e.writer, test: e.test ?? false, body: e.body };
+  }
+
+  private async recordRefusal(e: NewEntry, reason: string): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await this.insert(client, {
+        workspace: e.workspace,
+        type: 'write.refused',
+        subject: e.subject,
+        writer: 'gatekeeper',
+        test: e.test,
+        body: { attemptedType: String(e.type), attemptedBy: e.writer, subject: e.subject, reason },
+      });
+    } finally {
+      client.release();
+    }
+  }
+
+  private async attemptActor(client: pg.PoolClient, workspace: string, attempt: string | undefined): Promise<string | null> {
+    if (!attempt) return null;
+    const r = await client.query(
+      `SELECT body->>'actor' AS actor FROM entries WHERE workspace=$1 AND type='attempt.started' AND body->>'attempt'=$2 LIMIT 1`,
+      [workspace, attempt],
+    );
+    return r.rows[0]?.actor ?? null;
+  }
+
+  /** Returns a reason when the write is not allowed, or null. */
+  private async check(client: pg.PoolClient, e: NewEntry): Promise<string | null> {
+    if (!ENTRY_TYPES.includes(e.type)) return `unknown entry type ${String(e.type)}`;
+    if (e.type === 'write.refused') return 'only the gatekeeper records refusals';
+    const parsed = bodySchemas[e.type].safeParse(e.body);
+    if (!parsed.success) return `wrong shape: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`;
+    (e as { body: unknown }).body = parsed.data;
+    const body = parsed.data as Record<string, unknown>;
+    const w = e.writer;
+    const kind = writerKind(w);
+    const runtimeOk = RUNTIME_WRITERS[e.type]?.includes(w) ?? false;
+    const attempt = body.attempt as string | undefined;
+
+    switch (e.type) {
+      case 'attempt.submitted': {
+        const actor = await this.attemptActor(client, e.workspace, attempt);
+        if (!actor) return 'no such attempt';
+        return actor === w ? null : `only the attempt's actor (${actor}) may submit for it`;
+      }
+      case 'task.progress': {
+        if (runtimeOk) return null;
+        const actor = await this.attemptActor(client, e.workspace, attempt);
+        if (actor && actor === w && ['note', 'need'].includes(String(body.kind))) return null;
+        return 'actors may only add notes or needs to their own attempt';
+      }
+      case 'evidence.attached': {
+        if (runtimeOk) return null;
+        const actor = await this.attemptActor(client, e.workspace, attempt);
+        return actor && actor === w ? null : 'only the verifier or the attempt\'s actor may attach evidence';
+      }
+      case 'approval.given': {
+        if (kind !== 'person') return 'only a person may give an approval';
+        const actor = await this.attemptActor(client, e.workspace, attempt);
+        if (actor && actor === w) return 'an actor may not approve its own work';
+        const perm = approvalPermission(body as { target: string; guard?: string });
+        return this.authz.personMay(e.workspace, w.slice('person:'.length), perm) ? null : `person lacks permission ${perm}`;
+      }
+      case 'verdict.recorded': {
+        const actor = await this.attemptActor(client, e.workspace, attempt);
+        if (actor && actor === w) return 'an actor may not record a verdict on its own attempt';
+        if (runtimeOk) return null;
+        if (kind === 'person' && this.authz.personMay(e.workspace, w.slice(7), 'review')) return null;
+        return 'only the verifier or a reviewer may record a verdict';
+      }
+      case 'correction.made':
+        return kind === 'person' && this.authz.personMay(e.workspace, w.slice(7), 'correct')
+          ? null
+          : 'only a person with the correct permission may record a correction';
+      case 'playrun.started':
+        if (runtimeOk) return null;
+        return kind === 'person' && this.authz.personMay(e.workspace, w.slice(7), 'start') ? null : 'not allowed to start play runs';
+      default:
+        return runtimeOk ? null : `${w} may not write ${e.type}`;
+    }
+  }
+
+  async read(workspace: string, opts: { sinceSeq?: number; subject?: string; includeTest?: boolean; limit?: number } = {}): Promise<Entry[]> {
+    const where = ['workspace = $1'];
+    const args: unknown[] = [workspace];
+    if (opts.sinceSeq !== undefined) {
+      args.push(opts.sinceSeq);
+      where.push(`seq > $${args.length}`);
+    }
+    if (opts.subject) {
+      args.push(opts.subject);
+      where.push(`subject = $${args.length}`);
+    }
+    if (!opts.includeTest) where.push('test = false');
+    const limit = opts.limit ? `LIMIT ${Number(opts.limit)}` : '';
+    const r = await this.pool.query(`SELECT * FROM entries WHERE ${where.join(' AND ')} ORDER BY seq ${limit}`, args);
+    return r.rows.map(rowToEntry);
+  }
+
+  async readAll(workspace: string, includeTest = true): Promise<Entry[]> {
+    return this.read(workspace, { includeTest });
+  }
+
+  /** Calls back on every new entry (Postgres LISTEN/NOTIFY). Returns a stop function. */
+  async listen(onEntry: (workspace: string, seq: number) => void): Promise<() => Promise<void>> {
+    const client = await this.pool.connect();
+    await client.query('LISTEN valor_entries');
+    const handler = (msg: pg.Notification) => {
+      const [ws, seq] = String(msg.payload).split(':');
+      onEntry(ws, Number(seq));
+    };
+    client.on('notification', handler);
+    return async () => {
+      client.off('notification', handler);
+      await client.query('UNLISTEN valor_entries').catch(() => {});
+      client.release();
+    };
+  }
+}
+
+export function rowToEntry(r: Record<string, unknown>): Entry {
+  return {
+    seq: Number(r.seq),
+    at: new Date(r.at as string),
+    workspace: r.workspace as string,
+    type: r.type as EntryType,
+    subject: r.subject as string,
+    writer: r.writer as string,
+    test: Boolean(r.test),
+    body: r.body as never,
+  };
+}

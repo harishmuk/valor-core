@@ -1,0 +1,34 @@
+{
+  "name": "valor-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "VALOR core: the ledger, the runtime around it, and the resources they use.",
+  "bin": {
+    "valor": "./bin/valor.mjs"
+  },
+  "scripts": {
+    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "migrate": "tsx src/cli/main.ts migrate",
+    "ui": "tsx src/cli/main.ts ui"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "nodemailer": "^10.6.6",
+    "pg": "^8.23.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

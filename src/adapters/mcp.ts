@@ -52,7 +52,7 @@ export function buildMcpServer(engine: Engine, actor: string): McpServer {
     { description: 'Get your next piece of work: the brief, what done means, and any go-ahead. Returns {none: true} when there is nothing.' },
     async () => guarded(async () => {
       await engine.refresh();
-      return engine.openWorkFor(actor)[0] ?? { none: true };
+      return (await engine.openWorkWithMaterial(actor))[0] ?? { none: true };
     }),
   );
   server.registerTool(

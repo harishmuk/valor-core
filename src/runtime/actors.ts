@@ -20,6 +20,8 @@ export interface Brief {
   output?: { type: string; fields?: string[] };
   doneWhen: CheckSpec[]; // what "done" means, so the actor can aim at it
   context: { workspace: string[]; goal?: string; person?: string };
+  /** Data from sources VALOR read for this task (the context pack), keyed by name. */
+  material?: Record<string, unknown>;
   goAhead?: { action: Action; hash: string }; // present only after a person approved this exact action
   handoff?: string; // what earlier attempts tried, and why they did not pass
   test: boolean;

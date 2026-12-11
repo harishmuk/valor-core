@@ -28,6 +28,8 @@ export const AgentTaskStep = StepBase.extend({
   skill: z.string().optional(),
   instructions: z.string().optional(),
   actor: z.enum(['agent', 'service', 'person', 'any']).default('any'),
+  /** Source queries VALOR runs (read-only) and puts in the brief as material for the actor. */
+  context: z.array(z.object({ source: z.string(), query: z.string(), params: Json.default({}), as: z.string().optional() })).default([]),
   output: z.object({
     type: z.enum(['record', 'pointer', 'draft']),
     record_type: z.string().optional(),
@@ -159,6 +161,8 @@ export const Agent = z.object({
     z.object({ type: z.literal('mcp'), token: z.string().optional() }),
     z.object({ type: z.literal('http'), url: z.string() }),
     z.object({ type: z.literal('local'), name: z.string() }),
+    // Claude Managed Agents: VALOR starts one session per attempt; the agent hands in with a submit_result tool.
+    z.object({ type: z.literal('managed'), model: z.string().default('claude-sonnet-5-5'), agent_id: z.string().optional(), environment_id: z.string().optional(), toolset: z.boolean().default(true) }),
     z.object({ type: z.literal('inbox') }),
   ]),
   rank: z.number().default(10), // lower goes first

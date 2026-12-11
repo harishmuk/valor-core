@@ -25,7 +25,7 @@ files (see `valor-example-company` and `valor-example-customer`).
 | Runtime | Changes: copy and own, company updates with per-change bring-in, check → replay → approve | `src/runtime/changes.ts` |
 | Runtime | Learn: corrections become eval cases and proposed changes that must score better | `src/runtime/learn.ts` |
 | Runtime | Planner: goals without a play; plan, approve, review first runs, save as a play | `src/runtime/planner.ts` |
-| Runtime | Adapters: MCP (agents pull), HTTP (services), local (test agents), sources (file, Mailpit, HTTP) | `src/adapters/` |
+| Runtime | Adapters: MCP (agents pull), Claude Managed Agents (one session per attempt), HTTP (services), local (test agents), sources (file, Mailpit, HTTP) | `src/adapters/` |
 | Runtime | UI and CLI: inbox, runs, task trace, live ledger page, plays, updates, scorecards; `valor` | `src/ui/`, `src/cli/` |
 | Resources | Vault: credentials as `secret://name`, from `~/.valor/secrets.env` (outside every repo) | `src/util/vault.ts` |
 
@@ -41,14 +41,24 @@ An agent connects to `http://127.0.0.1:7071/mcp` with `Authorization: Bearer <it
 
 It cannot verify, approve or close anything: the gatekeeper refuses those
 writes from an actor. A service (an HTTP API with no judgment) joins the same
-way through the HTTP adapter; a person through the inbox. See
-`examples/claude-agent.ts` for a Claude agent on this contract.
+way through the HTTP adapter; a person through the inbox.
+
+## Claude Managed Agents
+
+An agent definition with `adapter: { type: managed, model: claude-sonnet-5-5 }`
+runs on Claude Managed Agents. For each attempt VALOR starts a session with the
+brief as the first message (including the context pack: source queries the
+step names under `context`). The agent hands in by calling one custom tool,
+`submit_result`; that becomes the agent's submission, and the verifier checks
+it like any other. A chase is a message into the same session. Needs
+`ANTHROPIC_API_KEY` in the vault. Run the live test with
+`VALOR_LIVE=1 node --import tsx --test test/07-managed.test.ts`.
 
 ## Run it
 
 ```sh
 ./scripts/setup-local.sh     # Mailpit, Postgres roles and databases, vault file, packages, tables
-pnpm test                    # 22 tests: each build step's "done when"
+pnpm test                    # 25 tests: each build step's "done when" (the live Managed Agents test runs with VALOR_LIVE=1)
 ./bin/valor.mjs run ../valor-example-customer --test-agents
 # UI   http://127.0.0.1:7070   (Inbox, Runs, Ledger, Plays, Updates, Agents)
 # MCP  http://127.0.0.1:7071/mcp
@@ -62,7 +72,7 @@ Other commands: `valor compile <ws>`, `start <ws> <goal> --as <person> --set key
 
 `--test-agents[=behaviour]` adds a scripted agent (good, quiet, false-finish,
 inventor, early-send, self-grader) so a workspace runs end to end with no
-outside agent. `ANTHROPIC_API_KEY` in the vault turns on rubric checks.
+outside agent. `ANTHROPIC_API_KEY` in the vault turns on rubric checks and Managed Agents.
 
 ## Tests
 

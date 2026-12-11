@@ -61,6 +61,7 @@ export function compilePlay(ws: Workspace, play: Play): Diagnostic[] {
       if (!step.done_checks.length) err(step.id, 'an agent task needs at least one done check');
       if (step.output.type === 'record' && !step.output.record_type) err(step.id, 'a record output needs record_type');
       if (step.skill && !ws.skills[step.skill]) err(step.id, `skill "${step.skill}" does not exist`);
+      for (const c of step.context) if (!ws.sources[c.source]?.def.queries[c.query]) err(step.id, `context reads ${c.source}.${c.query}, which does not exist`);
     }
     for (const c of checkSpecs) {
       const def = CHECKS[c.check];

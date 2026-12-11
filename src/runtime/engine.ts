@@ -12,6 +12,7 @@ import { Verifier } from './verifier.js';
 import { RecordWriter } from './records.js';
 import { getPath, render } from '../util/template.js';
 import { WorkspaceAuthz } from './authz.js';
+import { AnthropicManagedApi, invokeManaged, ManagedApi } from '../adapters/managed.js';
 import { compilePlay } from '../compiler/compile.js';
 import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
@@ -30,6 +31,9 @@ export interface EngineOptions {
   authz?: WorkspaceAuthz;
   /** Agent definitions added in memory (for example, local test agents for a demo). */
   extraAgents?: Agent[];
+  /** The Claude Managed Agents API (a fake in tests); created from the vault's key when first needed. */
+  managedApi?: ManagedApi;
+  managedPollMs?: number;
 }
 
 const CLOSED = new Set(['done', 'failed', 'cancelled']);
@@ -571,21 +575,45 @@ export class Engine implements RuntimeContext {
     };
   }
 
+  /** The context pack: what the step asks VALOR to read from sources for the actor. Read-only. */
+  async material(task: TaskView): Promise<Record<string, unknown> | undefined> {
+    const step = this.stepOf(task);
+    if (!step || step.kind !== 'agent_task' || !step.context.length) return undefined;
+    const input = (task.input as { input?: Record<string, unknown> }).input ?? {};
+    const item = (task.input as { item?: unknown }).item;
+    const out: Record<string, unknown> = {};
+    for (const c of step.context) out[c.as ?? `${c.source}.${c.query}`] = await this.sources.query(c.source, c.query, render(c.params, { ...input, input, item }) as Record<string, unknown>);
+    return out;
+  }
+
+  private managed?: ManagedApi;
+
   private invoke(task: TaskView, attempt: string, actor: string, handoff?: string): void {
     const def = this.agentDef(actor);
     if (!def) return;
     const brief = this.brief(task, attempt, handoff);
     const client = new ActorClient(this.ledger, actor, task.test);
     let p: Promise<unknown> | undefined;
+    const withMaterial = async () => {
+      brief.material = await this.material(task);
+      return brief;
+    };
     if (def.adapter.type === 'local') {
       const fn = this.localAgents[def.adapter.name];
       if (!fn) {
         this.errors.push(`no local agent named ${def.adapter.name}`);
         return;
       }
-      p = fn(brief, client);
+      p = withMaterial().then((b) => fn(b, client));
     } else if (def.adapter.type === 'http') {
-      p = invokeHttpService(def.adapter.url, brief, client);
+      const url = def.adapter.url;
+      p = withMaterial().then((b) => invokeHttpService(url, b, client));
+    } else if (def.adapter.type === 'managed') {
+      const cfg = def.adapter;
+      p = withMaterial().then((b) => {
+        this.managed ??= this.opts.managedApi ?? new AnthropicManagedApi();
+        return invokeManaged(this.managed, cfg, b, client, { pollMs: this.opts.managedPollMs });
+      });
     }
     // mcp: the agent pulls its work; inbox: a person picks it up in the UI.
     if (p) {
@@ -595,6 +623,13 @@ export class Engine implements RuntimeContext {
   }
 
   /** Work assigned to an actor that it has not handed in yet (for pull adapters: MCP, inbox). */
+  /** Work for a pull adapter (MCP, inbox), with its context pack. */
+  async openWorkWithMaterial(actor: string): Promise<Brief[]> {
+    const briefs = this.openWorkFor(actor);
+    for (const b of briefs) b.material = await this.material(this.state.tasks[b.task]);
+    return briefs;
+  }
+
   openWorkFor(actor: string): Brief[] {
     return Object.values(this.state.attempts)
       .filter((a) => a.actor === actor && a.status === 'running')

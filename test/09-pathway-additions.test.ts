@@ -4,6 +4,9 @@ import { createServer, Server } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { Engine } from '../src/runtime/engine.js';
+import { WorkspaceAuthz } from '../src/runtime/authz.js';
 import YAML from 'yaml';
 import { testEngine, DAY } from './helpers.js';
 import { compileWorkspace, compilePlay } from '../src/compiler/compile.js';
@@ -392,5 +395,41 @@ test('push listeners: a webhook wakes the listener now; a wrong secret is refuse
     hooks.close();
     await h.close();
     delete process.env.TEST_HOOK_SECRET;
+  }
+});
+
+test('a run keeps its version across a restart: after v2 is committed, a fresh engine finds v1 in git history', async () => {
+  const h = await testEngine([]);
+  const git = (...args: string[]) => execFileSync('git', ['-C', h.ex.customer, '-c', 'user.name=t', '-c', 'user.email=t@t.test', ...args], { stdio: 'ignore' });
+  try {
+    const play = (version: number, title: string) => `---\nid: hold\nversion: ${version}\ntitle: Hold\nsteps:\n  - { id: wait, kind: inbox, title: "${title}", chase_after: 1d, give_up_after: 3d }\n---\n`;
+    writeFile(join(h.ex.customer, 'plays', 'hold', 'PLAY.md'), play(1, 'Wait (v1)'));
+    writeFile(join(h.ex.customer, 'goals', 'hold-goal', 'GOAL.md'), '---\nid: hold-goal\ntitle: Hold\nowner: dana\nplay: hold\n---\n');
+    git('init', '-q');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'v1');
+    h.engine.reloadDefinitions();
+    const run = await h.engine.startGoal('hold-goal', 'person:dana');
+    await h.engine.runUntilIdle();
+    assert.equal(h.engine.state.playruns[run].playVersion, 1);
+
+    // v2 goes live and is committed, as an approved change would be.
+    writeFile(join(h.ex.customer, 'plays', 'hold', 'PLAY.md'), play(2, 'Wait (v2)'));
+    git('commit', '-q', '-am', 'v2');
+
+    // A restart: a new engine over the same ledger, which only loads v2 from disk.
+    const restarted = new Engine({ workspaceDir: h.ex.customer, ledger: h.ledger, workspaceId: h.engine.workspace, authz: new WorkspaceAuthz() });
+    await restarted.init();
+    assert.equal(restarted.ws.plays.hold.def.version, 2);
+    const p = restarted.playOf(restarted.state.playruns[run]);
+    assert.equal(p.version, 1);
+    assert.equal(p.steps[0].title, 'Wait (v1)');
+    const wait = Object.values(restarted.state.tasks).find((t) => t.playrun === run && t.step === 'wait')!;
+    await restarted.approve('dana', wait.id, 'approve');
+    await restarted.runUntilIdle();
+    assert.equal(restarted.state.playruns[run].status, 'done');
+    await restarted.stop();
+  } finally {
+    await h.close();
   }
 });

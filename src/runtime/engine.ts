@@ -18,6 +18,7 @@ import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration } from '../util/ids.js';
 import { conditionsHold, decide, evalFacts } from './decide.js';
+import { playAtVersion } from '../defs/history.js';
 
 export interface EngineOptions {
   workspaceDir: string;
@@ -268,8 +269,21 @@ export class Engine implements RuntimeContext {
   }
 
   playOf(run: PlayRunView): Play {
-    const p = run.play ? this.playVersions.get(`${run.play}@${run.playVersion}`) : undefined;
-    if (!p) throw new Error(`play ${run.play}@${run.playVersion} is not loaded`);
+    const key = `${run.play}@${run.playVersion}`;
+    let p = run.play ? this.playVersions.get(key) : undefined;
+    if (!p && run.play) {
+      // A run keeps the version it started on, even after a restart or a newer version: find it in the layers' history.
+      const dirs = [...this.ws.layers.filter((l) => l.name === run.layer), ...this.ws.layers.filter((l) => l.name !== run.layer)].map((l) => l.dir);
+      for (const dir of dirs) {
+        const found = playAtVersion(dir, run.play, Number(run.playVersion));
+        if (found) {
+          this.playVersions.set(key, found);
+          p = found;
+          break;
+        }
+      }
+    }
+    if (!p) throw new Error(`play ${key} is not loaded and is not in any layer's history`);
     return p;
   }
 

@@ -6,6 +6,7 @@ import { Play } from '../defs/schemas.js';
 import { splitFrontMatter } from '../defs/loader.js';
 import { compilePlay, Diagnostic } from '../compiler/compile.js';
 import { Engine } from './engine.js';
+import { playAtVersion, readPlayText } from '../defs/history.js';
 import { meanScore, replay, ReplayReport, runEvals, EvalResult } from './evals.js';
 import { newId, stableJson } from '../util/ids.js';
 import { loadWorkspace } from '../defs/loader.js';
@@ -102,31 +103,8 @@ export function playFile(play: Play, body: string): string {
   return `---\n${YAML.stringify(play, { lineWidth: 0 })}---\n${body.startsWith('\n') ? body.slice(1) : body}`;
 }
 
-function readPlayText(text: string): { play: Play; body: string } {
-  const { data, body } = splitFrontMatter(text);
-  return { play: Play.parse(data), body };
-}
-
 /** A company play as it was at a given version, from the company repo's git history. */
-export function companyPlayAt(companyDir: string, playId: string, version: number): Play | null {
-  const rel = `plays/${playId}/PLAY.md`;
-  const current = join(companyDir, rel);
-  if (existsSync(current)) {
-    const p = readPlayText(readFileSync(current, 'utf8')).play;
-    if (p.version === version) return p;
-  }
-  if (!existsSync(join(companyDir, '.git'))) return null;
-  const revs = execFileSync('git', ['-C', companyDir, 'log', '--format=%H', '--', rel]).toString().trim().split('\n').filter(Boolean);
-  for (const rev of revs) {
-    try {
-      const p = readPlayText(execFileSync('git', ['-C', companyDir, 'show', `${rev}:${rel}`]).toString()).play;
-      if (p.version === version) return p;
-    } catch {
-      // not parseable at that revision
-    }
-  }
-  return null;
-}
+export const companyPlayAt = playAtVersion;
 
 export function commit(dir: string, files: string[], message: string): void {
   if (!existsSync(join(dir, '.git'))) return;

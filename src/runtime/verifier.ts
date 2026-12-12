@@ -104,8 +104,11 @@ export class Verifier {
       const sent = (await this.ctx.sources.query(String(step.verify.source), String(step.verify.query), { from: from ?? '', to })).map(
         (m) => m as unknown as { id: string; to: string[]; subject: string; text: string },
       );
+      // A message that matches another approved action is that action's, not a wrong send of this one:
+      // two approved letters to the same person are both fine.
+      const released = this.releasedHashes();
       const exact = sent.filter((m) => messageHash(m) === actionHash(action));
-      const other = sent.filter((m) => messageHash(m) !== actionHash(action));
+      const other = sent.filter((m) => messageHash(m) !== actionHash(action) && !released.has(messageHash(m)));
       if (exact.length === 1 && !other.length) checks.push({ name: 'sent_exactly', pass: true, detail: `message ${exact[0].id} matches what was approved` });
       else if (!exact.length && !other.length) checks.push({ name: 'sent_exactly', pass: false, detail: `no message to ${to} found in ${step.verify.source}` });
       else if (exact.length > 1) checks.push({ name: 'sent_exactly', pass: false, detail: `sent ${exact.length} times` });

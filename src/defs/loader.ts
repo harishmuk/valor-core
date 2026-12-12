@@ -68,8 +68,21 @@ function files(path: string, ext: string): string[] {
   return readdirSync(path).filter((n) => n.endsWith(ext)).sort();
 }
 
+/**
+ * "Resource" is the current name for what older definitions call a "source": a definition may say
+ * `resource:` wherever `source:` is meant, and a step may be `call_resource`. Both names load the same.
+ */
+export function resourceAliases(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(resourceAliases);
+  if (!v || typeof v !== 'object') return v;
+  const o: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) o[k === 'resource' && !('source' in v) ? 'source' : k] = resourceAliases(x);
+  if (o.kind === 'call_resource') o.kind = 'call_source';
+  return o;
+}
+
 function parse<T>(schema: z.ZodType<T>, data: unknown, path: string, errors: string[]): T | null {
-  const r = schema.safeParse(data);
+  const r = schema.safeParse(resourceAliases(data));
   if (r.success) return r.data;
   errors.push(`${path}: ${r.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
   return null;
@@ -172,7 +185,8 @@ function loadLayer(ws: Workspace, dir: string, name: string, kind: 'company' | '
     }
   };
   yamlDir('agents', Agent, ws.agents);
-  yamlDir('sources', Source, ws.sources);
+  yamlDir('resources', Source, ws.sources);
+  yamlDir('sources', Source, ws.sources); // the older folder name still loads
   yamlDir('listeners', Listener, ws.listeners);
 
   const cp = join(dir, 'CONTEXT.md');

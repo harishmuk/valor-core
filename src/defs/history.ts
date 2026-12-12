@@ -2,12 +2,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Play } from './schemas.js';
-import { splitFrontMatter } from './loader.js';
+import { resourceAliases, splitFrontMatter } from './loader.js';
 
 /** A play file's text as a play and its body. */
 export function readPlayText(text: string): { play: Play; body: string } {
   const { data, body } = splitFrontMatter(text);
-  return { play: Play.parse(data), body };
+  return { play: Play.parse(resourceAliases(data)), body };
 }
 
 /**

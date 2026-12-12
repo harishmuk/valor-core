@@ -1,6 +1,7 @@
 {
   "name": "valor-core",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "description": "VALOR core: the ledger, the runtime around it, and the resources they use.",

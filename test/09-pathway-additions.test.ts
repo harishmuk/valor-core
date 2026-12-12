@@ -17,6 +17,7 @@ import { playFunnel } from '../src/runtime/funnel.js';
 import { startHooks } from '../src/ui/hooks.js';
 import { startUi } from '../src/ui/server.js';
 import { Play } from '../src/defs/schemas.js';
+import { resourceAliases } from '../src/defs/loader.js';
 import { LocalAgent } from '../src/runtime/actors.js';
 
 function writeFile(path: string, text: string) {
@@ -227,38 +228,38 @@ test('decide and conditions: comparisons, facts that summarise a list, and the c
   }
 });
 
-const REPORT = `CT CHEST WITHOUT CONTRAST
-FINDINGS: There is a 7 mm solid nodule in the right upper lobe (series 3, image 45).
-A 4 mm ground-glass nodule is seen in the left lower lobe. No other nodules.
-IMPRESSION: 7 mm solid pulmonary nodule, right upper lobe.`;
+const QUOTE = `QUOTE Q-1042 FOR NORTHWIND DISTRIBUTION
+ITEMS: We can supply 5000 corrugated boxes at 42 cents each (item BX-12).
+We can also supply 200 pallet-wrap rolls at 18 dollars each. No other items.
+TOTAL: 5000 corrugated boxes and 200 rolls, delivery in 10 days.`;
 
 test('quote_in_source: each value must be quoted word for word from the source document', async () => {
-  const sources: Sources = { has: () => true, query: async (_s, _q, p) => (p.id === 'r1' ? [{ id: 'r1', text: REPORT }] : []) };
-  const spec = { check: 'quote_in_source', path: 'nodules', quote: 'quote', values: ['size_mm', 'composition'], source: 'ehr', query: 'report', params: { id: '{{report_id}}' }, count_field: 'count' };
-  const run = (work: unknown) => runChecks([spec], work, { input: { report_id: 'r1' }, sources }).then((r) => r[0]);
+  const sources: Sources = { has: () => true, query: async (_s, _q, p) => (p.id === 'q1' ? [{ id: 'q1', text: QUOTE }] : []) };
+  const spec = { check: 'quote_in_source', path: 'items', quote: 'quote', values: ['qty', 'product'], source: 'mail', query: 'quote', params: { id: '{{quote_id}}' }, count_field: 'count' };
+  const run = (work: unknown) => runChecks([spec], work, { input: { quote_id: 'q1' }, sources }).then((r) => r[0]);
 
-  const good = { count: 2, nodules: [
-    { size_mm: 7, composition: 'solid', quote: 'There is a 7 mm solid nodule in the right upper lobe' },
-    { size_mm: 4, composition: 'ground_glass', quote: 'A 4 mm ground-glass nodule is seen in the left lower lobe.' },
+  const good = { count: 2, items: [
+    { qty: 5000, product: 'corrugated', quote: 'We can supply 5000 corrugated boxes at 42 cents each' },
+    { qty: 200, product: 'pallet_wrap', quote: 'We can also supply 200 pallet-wrap rolls at 18 dollars each.' },
   ] };
   assert.equal((await run(good)).pass, true);
   // Line breaks and case do not matter; the words do.
-  assert.equal((await run({ count: 1, nodules: [{ size_mm: 7, composition: 'solid', quote: 'IMPRESSION:  7 MM SOLID pulmonary nodule' }] })).pass, true);
-  // An invented size: the quote is real, but it does not say 9.
-  const invented = await run({ count: 1, nodules: [{ size_mm: 9, composition: 'solid', quote: 'There is a 7 mm solid nodule in the right upper lobe' }] });
+  assert.equal((await run({ count: 1, items: [{ qty: 5000, product: 'corrugated', quote: 'TOTAL:  5000 CORRUGATED boxes' }] })).pass, true);
+  // An invented quantity: the quote is real, but it does not say 6000.
+  const invented = await run({ count: 1, items: [{ qty: 6000, product: 'corrugated', quote: 'We can supply 5000 corrugated boxes at 42 cents each' }] });
   assert.equal(invented.pass, false);
-  assert.match(invented.detail!, /size_mm is 9, but the quote says/);
+  assert.match(invented.detail!, /qty is 6000, but the quote says/);
   // An invented quote.
-  assert.match((await run({ count: 1, nodules: [{ size_mm: 9, composition: 'solid', quote: 'a 9 mm solid nodule' }] })).detail!, /is not in the source/);
+  assert.match((await run({ count: 1, items: [{ qty: 6000, product: 'corrugated', quote: 'We can supply 6000 corrugated boxes' }] })).detail!, /is not in the source/);
   // The count must match what was quoted.
-  assert.match((await run({ count: 3, nodules: good.nodules })).detail!, /count says 3, but 2 item\(s\) were quoted/);
-  // Nothing found is a valid answer: "No other nodules" needs no quote.
-  assert.equal((await run({ count: 0, nodules: [] })).pass, true);
+  assert.match((await run({ count: 3, items: good.items })).detail!, /count says 3, but 2 item\(s\) were quoted/);
+  // Nothing found is a valid answer: "No other items" needs no quote.
+  assert.equal((await run({ count: 0, items: [] })).pass, true);
   // Numbers match as whole numbers.
-  assert.ok(valueInText(7, 'a 7.0 mm nodule'));
-  assert.ok(!valueInText(7, 'a 17 mm nodule'));
-  assert.ok(!valueInText(1, 'a 1.5 cm mass'));
-  assert.ok(valueInText(1.5, 'a 1.5 cm mass'));
+  assert.ok(valueInText(7, 'a 7.0 kg carton'));
+  assert.ok(!valueInText(7, 'a 17 kg carton'));
+  assert.ok(!valueInText(1, 'a 1.5 kg carton'));
+  assert.ok(valueInText(1.5, 'a 1.5 kg carton'));
 });
 
 test('preferred first actor: a run can name who goes first; after that, the usual order and retries', async () => {
@@ -292,7 +293,7 @@ function fakeFhir() {
     id: `r${n}`,
     status: 'final',
     subject: { reference: `Patient/p${n}` },
-    presentedForm: [{ contentType: 'text/plain', data: Buffer.from(`Report ${n}: a ${n + 4} mm nodule.`).toString('base64') }],
+    presentedForm: [{ contentType: 'text/plain', data: Buffer.from(`Report ${n}: a ${n + 4} mm finding.`).toString('base64') }],
   }));
   let signIns = 0;
   const server = createServer((req, res) => {
@@ -341,15 +342,15 @@ test('FHIR connector: signs in once, searches across pages, reads by id, and pic
     const reg = new SourceRegistry({ ehr: { def, layer: 'customer', path: '/x/sources/ehr.yaml', body: '' } }, '/x');
     const rows = await reg.query('ehr', 'final_reports', {});
     assert.equal(rows.length, 3, 'follows the next link');
-    assert.deepEqual(rows[0], { id: 'r1', patient: 'p1', text: 'Report 1: a 5 mm nodule.' });
-    assert.deepEqual(await reg.query('ehr', 'report', { id: 'r2' }), [{ id: 'r2', text: 'Report 2: a 6 mm nodule.' }]);
+    assert.deepEqual(rows[0], { id: 'r1', patient: 'p1', text: 'Report 1: a 5 mm finding.' });
+    assert.deepEqual(await reg.query('ehr', 'report', { id: 'r2' }), [{ id: 'r2', text: 'Report 2: a 6 mm finding.' }]);
     assert.deepEqual(await reg.query('ehr', 'report', { id: 'nope' }), []);
     assert.deepEqual(await reg.query('ehr', 'report', {}), [], 'a missing parameter looks nothing up');
     // Values are encoded into the URL ("Patient/p3" keeps its slash safe).
     assert.equal((await reg.query('ehr', 'for_patient', { patient: 'Patient/p3' })).length, 1);
     assert.equal(fhir.signIns(), 1, 'the token is reused');
     // quote_in_source works straight off a FHIR report.
-    const [c] = await runChecks([{ check: 'quote_in_source', path: 'n', values: ['size_mm'], source: 'ehr', query: 'report', params: { id: 'r3' } }], { n: [{ size_mm: 7, quote: 'a 7 mm nodule' }] }, { input: {}, sources: reg });
+    const [c] = await runChecks([{ check: 'quote_in_source', path: 'n', values: ['size_mm'], source: 'ehr', query: 'report', params: { id: 'r3' } }], { n: [{ size_mm: 7, quote: 'a 7 mm finding' }] }, { input: {}, sources: reg });
     assert.equal(c.pass, true);
   } finally {
     fhir.server.close();
@@ -432,4 +433,13 @@ test('a run keeps its version across a restart: after v2 is committed, a fresh e
   } finally {
     await h.close();
   }
+});
+
+test('a resource may be named the old way or the new way: `resource:` and `source:`, `call_resource` and `call_source` load the same', () => {
+  const now = { kind: 'call_resource', resource: 'mail', query: 'sent', done_checks: [{ check: 'matches_source', resource: 'registry' }] };
+  const old = { kind: 'call_source', source: 'mail', query: 'sent', done_checks: [{ check: 'matches_source', source: 'registry' }] };
+  assert.deepEqual(resourceAliases(now), old);
+  assert.deepEqual(resourceAliases(old), old);
+  // Where both are given, the definition's own `source` wins and `resource` is kept as written.
+  assert.deepEqual(resourceAliases({ source: 'a', resource: 'b' }), { source: 'a', resource: 'b' });
 });

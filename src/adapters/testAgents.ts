@@ -34,7 +34,8 @@ async function send(opts: TestAgentOptions, from: string, msg: { to: string; sub
 
 /** A good agent aims at what "done" means: it reads each_equals checks in its brief and follows them. */
 function shortlist(opts: TestAgentOptions, b: Brief, followDoneWhen = true): Row[] {
-  const rows = JSON.parse(readFileSync(opts.registryPath, 'utf8')) as Row[];
+  // The vendor list: rows marked as vendors (an ERP file also holds other records, such as requisitions).
+  const rows = (JSON.parse(readFileSync(opts.registryPath, 'utf8')) as (Row & { type?: string })[]).filter((r) => r.type === undefined || r.type === 'vendor');
   const n = Number(b.input.shortlist_size ?? 10);
   const musts = followDoneWhen ? b.doneWhen.filter((c) => c.check === 'each_equals') : [];
   return rows

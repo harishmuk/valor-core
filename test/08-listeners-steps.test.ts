@@ -18,7 +18,7 @@ test('listener runner: a new item starts the goal once, on schedule, and never t
   const h = await testEngine([]);
   try {
     const { engine, ex } = h;
-    writeFile(join(ex.customer, 'listeners', 'new-request.yaml'), YAML.stringify({ id: 'new-request', source: 'requests', query: 'open', every: '5m', dedupe_key: 'id', start: { goal: 'q1-boxes', input_from_item: { category: 'category', region: 'region' } }, enabled: true }));
+    writeFile(join(ex.customer, 'listeners', 'new-request.yaml'), YAML.stringify({ id: 'new-request', resource: 'erp', query: 'open_requisitions', every: '5m', dedupe_key: 'id', start: { goal: 'q1-boxes', input_from_item: { category: 'category', region: 'region' } }, enabled: true }));
     engine.reloadDefinitions();
     assert.deepEqual(compileWorkspace(engine.ws).errors, []);
 
@@ -31,9 +31,9 @@ test('listener runner: a new item starts the goal once, on schedule, and never t
     assert.equal(runs[0].input.category, 'corrugated boxes');
 
     // A second request arrives; it is picked up on the next poll, not before.
-    const reqFile = join(ex.customer, 'data', 'requests.json');
+    const reqFile = join(ex.customer, 'data', 'erp.json');
     const reqs = JSON.parse(readFileSync(reqFile, 'utf8'));
-    reqs.push({ id: 'req-2', category: 'pallets', region: 'PA', status: 'open' }, { id: 'req-3', category: 'pallets', region: 'PA', status: 'closed' });
+    reqs.push({ type: 'requisition', id: 'req-2', category: 'pallets', region: 'PA', status: 'open' }, { type: 'requisition', id: 'req-3', category: 'pallets', region: 'PA', status: 'closed' });
     writeFileSync(reqFile, JSON.stringify(reqs));
     await engine.tick();
     assert.equal(Object.values(engine.state.playruns).length, 1, 'waits for the schedule');
@@ -69,7 +69,7 @@ inputs:
   region: { type: string, default: NJ }
   from: { type: string, default: sales@gardenstatebox.test }
 steps:
-  - { id: lookup, kind: call_source, title: Look up suppliers, source: supplier-registry, query: search, params: { category: "{{category}}", region: "{{region}}" } }
+  - { id: lookup, kind: call_source, title: Look up suppliers, resource: erp, query: vendors, params: { category: "{{category}}", region: "{{region}}" } }
   - { id: how-many, kind: compute, title: Count them, fn: count, args: { from: "{{steps.lookup}}" } }
   - { id: pause, kind: wait, title: Wait an hour, for: time, duration: 1h }
   - { id: reply, kind: wait, title: Wait for a reply, for: event, source: mail, query: replies, params: { from: "{{from}}" }, timeout: 1d }

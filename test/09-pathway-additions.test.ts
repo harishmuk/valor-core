@@ -365,26 +365,26 @@ test('push listeners: a webhook wakes the listener now; a wrong secret is refuse
   const port = (hooks.address() as AddressInfo).port;
   try {
     const { engine, ex } = h;
-    writeFile(join(ex.customer, 'listeners', 'new-request.yaml'), YAML.stringify({ id: 'new-request', source: 'requests', query: 'open', every: '1h', dedupe_key: 'id', push: { secret: 'secret://TEST_HOOK_SECRET' }, start: { goal: 'q1-boxes', input_from_item: { category: 'category' } }, enabled: true }));
+    writeFile(join(ex.customer, 'listeners', 'new-request.yaml'), YAML.stringify({ id: 'new-request', resource: 'erp', query: 'open_requisitions', every: '1h', dedupe_key: 'id', push: { secret: 'secret://TEST_HOOK_SECRET' }, start: { goal: 'q1-boxes', input_from_item: { category: 'category' } }, enabled: true }));
     engine.reloadDefinitions();
     assert.deepEqual(compileWorkspace(engine.ws).errors, []);
     // A required input is filled by the listener that starts the goal; without that listener, it is missing.
-    writeFile(join(ex.customer, 'plays', 'needs-id', 'PLAY.md'), '---\nid: needs-id\nversion: 1\ntitle: Needs an id\ninputs:\n  id: { type: string, required: true }\nsteps:\n  - { id: look, kind: call_source, title: Look, source: requests, query: open }\n---\n');
+    writeFile(join(ex.customer, 'plays', 'needs-id', 'PLAY.md'), '---\nid: needs-id\nversion: 1\ntitle: Needs an id\ninputs:\n  id: { type: string, required: true }\nsteps:\n  - { id: look, kind: call_source, title: Look, resource: erp, query: open_requisitions }\n---\n');
     writeFile(join(ex.customer, 'goals', 'by-item', 'GOAL.md'), '---\nid: by-item\ntitle: One per item\nowner: dana\nplay: needs-id\n---\n');
     engine.reloadDefinitions();
     assert.match(compileWorkspace(engine.ws).errors.map((e) => e.message).join(), /missing required input "id"/);
-    writeFile(join(ex.customer, 'listeners', 'by-item.yaml'), YAML.stringify({ id: 'by-item', source: 'requests', query: 'open', start: { goal: 'by-item', input_from_item: { id: 'id' } }, enabled: false }));
+    writeFile(join(ex.customer, 'listeners', 'by-item.yaml'), YAML.stringify({ id: 'by-item', resource: 'erp', query: 'open_requisitions', start: { goal: 'by-item', input_from_item: { id: 'id' } }, enabled: false }));
     engine.reloadDefinitions();
     assert.deepEqual(compileWorkspace(engine.ws).errors, []);
     await engine.tick();
     assert.equal(Object.keys(engine.state.playruns).length, 1);
 
-    const reqFile = join(ex.customer, 'data', 'requests.json');
-    writeFileSync(reqFile, JSON.stringify([...JSON.parse(readFileSync(reqFile, 'utf8')), { id: 'req-9', category: 'pallets', region: 'PA', status: 'open' }]));
+    const reqFile = join(ex.customer, 'data', 'erp.json');
+    writeFileSync(reqFile, JSON.stringify([...JSON.parse(readFileSync(reqFile, 'utf8')), { type: 'requisition', id: 'req-9', category: 'pallets', region: 'PA', status: 'open' }]));
     await engine.tick();
     assert.equal(Object.keys(engine.state.playruns).length, 1, 'the next poll is an hour away');
 
-    const post = (auth?: string, path = '/hooks/new-request') => fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: auth ? { authorization: auth } : {}, body: JSON.stringify({ resourceType: 'DiagnosticReport', id: 'forged' }) });
+    const post = (auth?: string, path = '/hooks/new-request') => fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: auth ? { authorization: auth } : {}, body: JSON.stringify({ id: 'forged' }) });
     assert.equal((await post('Bearer wrong')).status, 401);
     assert.equal((await post()).status, 401);
     assert.equal((await post('Bearer hook-secret', '/hooks/unknown')).status, 404);

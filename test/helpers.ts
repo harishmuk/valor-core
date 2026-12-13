@@ -88,7 +88,7 @@ export async function testEngine(agents: TestAgentSpec[], opts: { extraAgents?: 
     ledger: t.ledger,
     workspaceId: t.workspace,
     authz,
-    localAgents: { ...makeTestAgents({ registryPath: join(ex.customer, 'data', 'suppliers.json') }), ...(opts.extraAgents ?? {}) },
+    localAgents: { ...makeTestAgents({ registryPath: join(ex.customer, 'data', 'erp.json') }), ...(opts.extraAgents ?? {}) },
   });
   await engine.init();
   return {

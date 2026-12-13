@@ -16,7 +16,7 @@ test('step 9: a correction becomes an eval case and a proposed change, which rea
     await engine.startGoal('q1-boxes', 'person:dana', { input: { shortlist_size: 3 } });
     await engine.runUntilIdle();
     const shortlist = Object.values(engine.state.tasks).find((t) => t.step === 'shortlist')!;
-    const registry = JSON.parse(readFileSync(join(h.ex.customer, 'data', 'suppliers.json'), 'utf8'));
+    const registry = JSON.parse(readFileSync(join(h.ex.customer, 'data', 'erp.json'), 'utf8'));
     const iso = registry.filter((r: { category: string; region: string; iso9001: boolean }) => r.category === 'corrugated boxes' && r.region === 'NJ' && r.iso9001).slice(0, 3);
     // Dana: two of these are fine, one is not ISO 9001 certified. Every shortlist should require it.
     await engine.correct('dana', { task: shortlist.id, verdict: 'rework', reasonTags: ['require:iso9001=true'], note: 'Only ISO 9001 certified suppliers', reach: 'play', after: { suppliers: iso } });
@@ -63,7 +63,7 @@ owner: dana
 input: { category: pallets, region: PA, shortlist_size: 3 }
 done_when:
   - { check: count, path: suppliers, equals: 3 }
-  - { check: matches_source, path: suppliers, source: supplier-registry, query: by_domain, key: domain, fields: [name, region], sample: 1 }
+  - { check: matches_source, path: suppliers, resource: erp, query: vendor_by_domain, key: domain, fields: [name, region], sample: 1 }
 runs_reviewed_by_owner: 3
 propose_play_after: 3
 ---

@@ -40,7 +40,7 @@ const managedAgent = { id: 'claude-researcher', behavior: '', rank: 1, handles: 
 test('managed agents: the brief carries the context pack; submit_result becomes the agent\'s submission, checked by VALOR', async () => {
   // The fake "agent" copies rows from the material in its brief, like a real one would.
   const fake = new FakeManaged((text) => {
-    const m = /### registry_matches\n([\s\S]*?)(\n\n|$)/.exec(text);
+    const m = /### vendor_list\n([\s\S]*?)(\n\n|$)/.exec(text);
     const rows = JSON.parse(m![1]).slice(0, 3);
     return { output: { suppliers: rows }, notes: 'Took the first three registry matches.' };
   });
@@ -58,7 +58,7 @@ test('managed agents: the brief carries the context pack; submit_result becomes 
     assert.equal(t.status, 'done');
     const s = fake.sessions.get('sesn_1')!;
     assert.match(s.text, /## Done when \(VALOR checks these\)/);
-    assert.match(s.text, /registry_matches/);
+    assert.match(s.text, /vendor_list/);
     assert.match(s.results[0], /Submitted/);
     assert.ok(t.notes.some((n) => /Managed Agents session sesn_1/.test(n.note ?? '')));
   } finally {

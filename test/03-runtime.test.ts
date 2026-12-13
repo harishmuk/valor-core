@@ -136,7 +136,7 @@ test('step 4: an invented supplier is caught against the registry', async () => 
     const t = engine.state.tasks[tasksFor(engine, 'shortlist')[0].id];
     const first = engine.state.attempts[t.attempts[0]];
     assert.equal(first.status, 'failed');
-    assert.match(first.verdicts[0].checks.find((c) => c.name === 'matches_source')!.detail!, /imaginaryboxes\.test is not in supplier-registry/);
+    assert.match(first.verdicts[0].checks.find((c) => c.name === 'matches_source')!.detail!, /imaginaryboxes\.test is not in erp/);
     assert.equal(t.status, 'done');
     assert.ok(!JSON.stringify(engine.state.records).includes('imaginaryboxes'));
   } finally {
@@ -194,7 +194,7 @@ test('step 4: a rejected message is never sent; a guard can block one outright',
   try {
     const { engine } = h;
     // Give the first registry supplier a free-mail address: the company guard blocks sending to it.
-    const reg = join(h.ex.customer, 'data', 'suppliers.json');
+    const reg = join(h.ex.customer, 'data', 'erp.json');
     const rows = JSON.parse(readFileSync(reg, 'utf8'));
     rows[0].email = 'garden.state.box@gmail.com';
     writeFileSync(reg, JSON.stringify(rows));
@@ -232,8 +232,8 @@ test('step 3: an agent works through the contract over MCP alone', async () => {
     const brief = JSON.parse((res.content as { text: string }[])[0].text);
     assert.equal(brief.input.shortlist_size, 2);
     assert.ok(brief.doneWhen.some((c: { check: string }) => c.check === 'matches_source'));
-    const rows = JSON.parse(readFileSync(join(h.ex.customer, 'data', 'suppliers.json'), 'utf8')).filter((r: { category: string; region: string }) => r.category === 'corrugated boxes' && r.region === 'NJ').slice(0, 2);
-    await client.callTool({ name: 'add_note', arguments: { attempt: brief.attempt, note: 'searching the registry' } });
+    const rows = JSON.parse(readFileSync(join(h.ex.customer, 'data', 'erp.json'), 'utf8')).filter((r: { type: string; category: string; region: string }) => r.type === 'vendor' && r.category === 'corrugated boxes' && r.region === 'NJ').slice(0, 2);
+    await client.callTool({ name: 'add_note', arguments: { attempt: brief.attempt, note: 'searching the vendor list' } });
     const sub = await client.callTool({ name: 'submit', arguments: { attempt: brief.attempt, output: { suppliers: rows } } });
     assert.match((sub.content as { text: string }[])[0].text, /submitted/);
     await client.close();
@@ -251,7 +251,7 @@ test('step 3: an agent works through the contract over MCP alone', async () => {
 });
 
 test('step 3: a service (an HTTP API with no judgment) joins through the same contract', async () => {
-  const registry = JSON.parse(readFileSync('/home/claude/valor-example-customer/data/suppliers.json', 'utf8'));
+  const registry = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'valor-example-customer', 'data', 'erp.json'), 'utf8')).filter((r: { type: string }) => r.type === 'vendor');
   const svc = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);

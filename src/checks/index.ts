@@ -119,6 +119,14 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
       return missing.length ? bad('contains', `${s.field} does not mention: ${missing.join(', ')}`) : ok('contains');
     },
   },
+  excludes: {
+    params: ['field', 'any'],
+    run: (s, work) => {
+      const v = norm(getPath(work, s.field as string));
+      const found = ((s.any as unknown[]) ?? []).filter((x) => v.includes(norm(x)));
+      return found.length ? bad('excludes', `${s.field} mentions what it must not: ${found.join(', ')}`) : ok('excludes');
+    },
+  },
   matches_source: {
     params: ['path', 'source', 'query', 'key', 'fields', 'sample'],
     needs: 'source',

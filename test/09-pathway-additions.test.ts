@@ -443,3 +443,12 @@ test('a resource may be named the old way or the new way: `resource:` and `sourc
   // Where both are given, the definition's own `source` wins and `resource` is kept as written.
   assert.deepEqual(resourceAliases({ source: 'a', resource: 'b' }), { source: 'a', resource: 'b' });
 });
+
+test('excludes: a field must not mention any of the listed words (case and spacing ignored)', async () => {
+  const spec = { check: 'excludes', field: 'body', any: ['Northwind', 'trial drug'] };
+  const [ok] = await runChecks([spec], { body: 'Please arrange pulmonary function tests.' }, { input: {}, sources: undefined as never });
+  assert.equal(ok.pass, true);
+  const [bad] = await runChecks([spec], { body: 'Consider the  TRIAL drug from northwind.' }, { input: {}, sources: undefined as never });
+  assert.equal(bad.pass, false);
+  assert.match(bad.detail ?? '', /Northwind, trial drug/);
+});

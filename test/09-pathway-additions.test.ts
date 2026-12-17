@@ -452,3 +452,20 @@ test('excludes: a field must not mention any of the listed words (case and spaci
   assert.equal(bad.pass, false);
   assert.match(bad.detail ?? '', /Northwind, trial drug/);
 });
+
+test('a play file starts with the play in plain words, written by VALOR; rewriting it leaves the definition as it was', async () => {
+  const { withSummary, playSummary } = await import('../src/defs/summary.js');
+  const { readPlayText } = await import('../src/defs/history.js');
+  const { playFile } = await import('../src/runtime/changes.js');
+  const { readFileSync } = await import('node:fs');
+  const text = readFileSync(new URL('../../valor-example-company/plays/vendor-rfq/PLAY.md', import.meta.url), 'utf8');
+  const once = withSummary(text);
+  assert.equal(withSummary(once), once, 'writing it again changes nothing');
+  assert.deepEqual(readPlayText(once).play, readPlayText(text).play, 'the definition is untouched');
+  assert.equal(readPlayText(once).body, readPlayText(text).body);
+  const { play, body } = readPlayText(text);
+  assert.match(playFile(play, body), /^---\n# ---- In plain words/);
+  const lines = playSummary(play).join('\n');
+  assert.match(lines, /1\. An agent: Shortlist \[shortlist size\] \[category\] suppliers in \[region\]/);
+  assert.match(lines, /Action message\.send: .*VALOR then confirms it with sent_exactly/);
+});

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import YAML from 'yaml';
+import { summaryBlock } from '../defs/summary.js';
 import { Play } from '../defs/schemas.js';
 import { splitFrontMatter } from '../defs/loader.js';
 import { compilePlay, Diagnostic } from '../compiler/compile.js';
@@ -99,8 +100,9 @@ export function diff(a: Play, b: Play): { path: string; from: unknown; to: unkno
   return keys.filter((k) => stableJson(fa[k]) !== stableJson(fb[k])).map((k) => ({ path: k, from: fa[k], to: fb[k] }));
 }
 
+/** A play's file: its plain-words block, the definition VALOR runs, then the notes for people. */
 export function playFile(play: Play, body: string): string {
-  return `---\n${YAML.stringify(play, { lineWidth: 0 })}---\n${body.startsWith('\n') ? body.slice(1) : body}`;
+  return `---\n${summaryBlock(play)}${YAML.stringify(play, { lineWidth: 0 })}---\n${body.startsWith('\n') ? body.slice(1) : body}`;
 }
 
 /** A company play as it was at a given version, from the company repo's git history. */

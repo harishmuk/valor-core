@@ -1,4 +1,6 @@
 import { join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { withSummary } from '../defs/summary.js';
 import { migrate, runtimePool } from '../ledger/db.js';
 import { Ledger } from '../ledger/gatekeeper.js';
 import { fold } from '../ledger/views.js';
@@ -19,6 +21,7 @@ import { extraCommands, uiExtensions } from './extra.js';
  *
  *   migrate                       create the ledger tables and grants (owner role)
  *   compile   <ws>                check every definition in a workspace
+ *   summarize <layer dir>         write each play file's plain-words block (the definition is left as it is)
  *   run       <ws>                run the runtime, the UI (:7070), MCP (:7071) and push hooks (:7072)
  *                                 [--hooks-host 0.0.0.0] lets a container reach the hooks
  *   start     <ws> <goal>         start a goal  [--as person] [--set key=value ...] [--first actor]
@@ -67,6 +70,18 @@ async function main() {
       await migrate();
       console.log('ledger ready');
       return;
+    case 'summarize': {
+      const dir = join(resolve(ws), 'plays');
+      for (const id of existsSync(dir) ? readdirSync(dir) : []) {
+        const p = join(dir, id, 'PLAY.md');
+        if (!existsSync(p)) continue;
+        const before = readFileSync(p, 'utf8');
+        const after = withSummary(before);
+        if (after !== before) writeFileSync(p, after);
+        console.log(`${after !== before ? 'wrote' : 'unchanged'} ${p}`);
+      }
+      return;
+    }
     case 'compile': {
       const r = compileWorkspace(loadWorkspace(ws));
       for (const d of [...r.errors, ...r.warnings]) console.log(`${d.severity.padEnd(7)} ${d.where}: ${d.message}`);

@@ -111,6 +111,8 @@ export const ComputeStep = StepBase.extend({
   facts: z.record(z.string(), Fact).optional(),
   /** decide: rows read in order; the first that matches wins. */
   table: z.array(DecisionRow).optional(),
+  /** decide: a case no row covers goes to an agent (the default), or to a person. */
+  on_gap: z.enum(['agent', 'person']).default('agent'),
 });
 export type ComputeStep = z.infer<typeof ComputeStep>;
 
@@ -184,6 +186,8 @@ export const Goal = z.object({
   metric: z.string().optional(),
   runs_reviewed_by_owner: z.number().int().nonnegative().default(3),
   propose_play_after: z.number().int().positive().default(3),
+  /** Goal-led work (no play): how many turns an agent gets before the owner is asked to step in. */
+  max_turns: z.number().int().positive().default(10),
 });
 export type Goal = z.infer<typeof Goal>;
 

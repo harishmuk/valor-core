@@ -1,8 +1,8 @@
 import { Ledger } from '../ledger/gatekeeper.js';
-import { apply, emptyState, fold, PlayRunView, State, TaskView } from '../ledger/views.js';
+import { apply, AttemptView, emptyState, fold, PlayRunView, State, TaskView } from '../ledger/views.js';
 import { Action, Entry, EntryType, NewEntry } from '../ledger/types.js';
 import { loadWorkspace, Workspace } from '../defs/loader.js';
-import { ActionStep, Agent, AgentTaskStep, Play, Step } from '../defs/schemas.js';
+import { ActionStep, Agent, AgentTaskStep, CheckSpec, ComputeStep, Goal, Play, Step } from '../defs/schemas.js';
 import { SourceRegistry, Sources } from '../adapters/sources.js';
 import { Judge } from '../checks/index.js';
 import { ActorClient, Brief, invokeHttpService, LocalAgent } from './actors.js';
@@ -13,11 +13,12 @@ import { RecordWriter } from './records.js';
 import { getPath, render } from '../util/template.js';
 import { WorkspaceAuthz } from './authz.js';
 import { AnthropicManagedApi, invokeManaged, ManagedApi } from '../adapters/managed.js';
-import { compilePlay } from '../compiler/compile.js';
+import { compilePlay, guardsFor } from '../compiler/compile.js';
 import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration } from '../util/ids.js';
-import { conditionsHold, decide, evalFacts } from './decide.js';
+import { conditionsHold, evalFacts, findRow } from './decide.js';
+import { CHECKS } from '../checks/index.js';
 import { playAtVersion } from '../defs/history.js';
 
 export interface EngineOptions {
@@ -41,6 +42,73 @@ export interface EngineOptions {
 }
 
 const CLOSED = new Set(['done', 'failed', 'cancelled']);
+
+/** An approved plan for a goal with no play: the approach in words, the outside actions it expects, and the guards on each. */
+export interface GoalPlan {
+  approach: string;
+  actions: string[];
+  guards: Record<string, string[]>;
+}
+
+/** What one turn of goal-led work hands in. */
+export interface TurnOutput {
+  note?: string;
+  result?: unknown;
+  requests?: TurnRequest[];
+  next_turn_after?: string;
+}
+export type TurnRequest =
+  | { type: 'action'; title?: string; action: Action; verify: CheckSpec }
+  | { type: 'task'; for: 'person'; role: string; title: string; instructions?: string }
+  | { type: 'task'; for: 'agent'; title: string; instructions?: string; done_checks?: CheckSpec[] };
+
+/**
+ * A task made at run time rather than from a play's step (a turn, something an
+ * agent asked for, a gap in a play, a play being written): it carries its own
+ * brief, and how to route and check it.
+ */
+interface Adhoc {
+  instructions?: string;
+  output?: { type: string; fields?: string[] };
+  doneWhen?: CheckSpec[];
+  route?: string;
+  by?: string;
+  verify?: CheckSpec;
+  runs?: string[];
+}
+function adhocOf(task: TaskView | undefined): Adhoc | undefined {
+  return (task?.input as { adhoc?: Adhoc } | undefined)?.adhoc;
+}
+
+function planInstructions(ws: Workspace, goal: Goal | undefined): string {
+  const actions = [...new Set(Object.values(ws.guards).flatMap((g) => g.def.applies_to.actions))];
+  return [
+    'Plan how you will reach this goal. The owner approves the plan; then you do the work, in turns, with your own tools, and VALOR checks the result against the real systems.',
+    'Return {approach, actions}. approach: in plain words, how you will reach the goal, what you will read, and whom you will need. actions: the kinds of outside action you expect to take (for example message.send); each one still needs its own go-ahead when you get there, and you may take no kind the plan does not list.',
+    `The goal is done when: ${JSON.stringify(goal?.done_when ?? [])}.`,
+    actions.length ? `Action kinds with guards in this workspace: ${actions.join(', ')}.` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function turnInstructions(ws: Workspace, goal: Goal, plan: GoalPlan | undefined, failed: string[]): string {
+  const roles = Object.keys(ws.access.roles);
+  return [
+    `Work toward the goal "${goal.title}" with your own tools. The owner has approved your plan: do not ask for that again. Your material holds the plan and the history of this work: every earlier turn, what you asked for and what came of it.`,
+    'Hand in {note, result?, requests?, next_turn_after?}:',
+    '- note: what you did this turn, and what comes next.',
+    "- result: your work toward the goal, in the shape the done checks read. VALOR checks it against the real systems after each turn; your word alone never closes the goal.",
+    `- requests: what you need from others. Each is one of: {type: "action", action: {kind, params}, verify: <a check>} for an outside action you will take yourself once a person approves exactly it (only kinds in the plan: ${(plan?.actions ?? []).join(', ') || 'none'}; never act before the go-ahead; VALOR then runs verify against the real system); {type: "task", for: "person", role, title, instructions} for a person (roles: ${roles.join(', ')}); {type: "task", for: "agent", title, instructions, done_checks?} for another agent.`,
+    '- next_turn_after: when you are waiting on the outside world, how long to wait before your next turn (for example "2d"). Otherwise your next turn starts once what you asked for is done.',
+    `Checks you may name: ${Object.keys(CHECKS).join(', ')}.`,
+    failed.length ? `The goal is not met yet: ${failed.join('; ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+const TURN_OUTPUT = { type: 'json', fields: ['note'] };
 
 /**
  * The runtime around the ledger. Each tick reads new entries, works out what
@@ -302,6 +370,7 @@ export class Engine implements RuntimeContext {
   }
 
   private async advanceRun(run: PlayRunView): Promise<void> {
+    if (!run.play) return this.advanceGoalRun(run);
     const play = this.playOf(run);
     for (const step of play.steps) {
       const st = run.steps[step.id];
@@ -364,8 +433,10 @@ export class Engine implements RuntimeContext {
       }
       case 'compute': {
         if (step.fn === 'decide') {
-          const d = decide(step.table ?? [], evalFacts(step.facts ?? {}, ctxFor(undefined)));
-          return void (await done({ ...d.result, row: d.row, facts: d.facts }));
+          const facts = evalFacts(step.facts ?? {}, ctxFor(undefined));
+          const d = findRow(step.table ?? [], facts);
+          if (d) return void (await done({ ...d.result, row: d.row, facts: d.facts }));
+          return void (await this.openGap(run, play, step, facts)); // no rule covers this case
         }
         const args = render(step.args, ctxFor(undefined)) as Record<string, unknown>;
         const from = args.from as unknown;
@@ -454,6 +525,222 @@ export class Engine implements RuntimeContext {
     if (!pending) await end();
   }
 
+  // ---- goal-led work (a goal with no play) -------------------------------------
+
+  /** Start work on a goal with no play, following an approved plan: an agent works in turns, VALOR checks the goal after each. */
+  async startGoalRun(goalId: string, planTask: string, by: string): Promise<string> {
+    const goal = this.ws.goals[goalId]?.def;
+    if (!goal) throw new Error(`No goal ${goalId}`);
+    const playrun = newId('run');
+    await this.append({ type: 'playrun.started', subject: playrun, writer: 'runtime:loop', body: { playrun, goal: goalId, play: null, playVersion: null, input: goal.input, startedBy: by, plan: planTask } });
+    return playrun;
+  }
+
+  private planOf(run: PlayRunView): GoalPlan | undefined {
+    return (this.state.tasks[run.plan ?? '']?.output as { plan?: GoalPlan } | undefined)?.plan;
+  }
+
+  private turnsOf(run: PlayRunView): TaskView[] {
+    return Object.values(this.state.tasks)
+      .filter((t) => t.playrun === run.id && /^turn-\d+$/.test(t.step))
+      .sort((a, b) => Number(a.step.slice(5)) - Number(b.step.slice(5)));
+  }
+
+  private async newTask(run: PlayRunView, body: { step: string; kind: 'agent_task' | 'action' | 'inbox'; title: string; adhoc: Adhoc; extra?: Record<string, unknown> }): Promise<TaskView> {
+    const task = newId('task');
+    await this.append({ type: 'task.created', subject: task, writer: 'runtime:loop', test: run.test, body: { task, playrun: run.id, goal: run.goal, step: body.step, kind: body.kind, title: body.title, input: { input: run.input, ...(body.extra ?? {}), adhoc: body.adhoc } } });
+    return this.state.tasks[task];
+  }
+
+  private async createTurn(run: PlayRunView, goal: Goal, n: number, failed: string[]): Promise<void> {
+    await this.newTask(run, {
+      step: `turn-${n}`,
+      kind: 'agent_task',
+      title: `Turn ${n}: ${goal.title}`,
+      adhoc: { instructions: turnInstructions(this.ws, goal, this.planOf(run), failed), output: TURN_OUTPUT, doneWhen: goal.done_when, route: 'pursue' },
+      extra: { failed },
+    });
+  }
+
+  private async advanceGoalRun(run: PlayRunView): Promise<void> {
+    const goal = this.ws.goals[run.goal]?.def;
+    const fail = (reason: string) => this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, status: 'failed', reason } });
+    if (!goal) return void (await fail(`no goal ${run.goal}`));
+    if (run.outcomes.done_when?.met) return this.finishGoalRun(run, goal);
+    const turns = this.turnsOf(run);
+    const last = turns.at(-1);
+    if (!last) return this.createTurn(run, goal, 1, []);
+    if (!CLOSED.has(last.status)) return;
+    if (last.status !== 'done') return void (await fail(`turn ${turns.length} did not finish: ${last.closeReason ?? last.status}`));
+    const n = turns.length;
+    const out = (last.output ?? {}) as TurnOutput;
+
+    // What the agent asked for becomes tasks: an action waits on its guards; work goes to a person or another agent.
+    const asked = Object.values(this.state.tasks).filter((t) => t.playrun === run.id && t.step.startsWith(`turn-${n}.`));
+    if (!asked.length && out.requests?.length) {
+      const by = last.attempts.map((id) => this.state.attempts[id]).find((a) => a.status === 'passed')?.actor;
+      for (const [i, r] of out.requests.entries()) {
+        const step = `turn-${n}.${i + 1}`;
+        if (r.type === 'action') {
+          const t = await this.newTask(run, { step, kind: 'action', title: r.title ?? `${r.action.kind} (${by ?? 'agent'})`, adhoc: { by, verify: r.verify, instructions: 'A person approved exactly this action. Do it with your own tools, then hand in {phase: "done"}, with a pointer if it created a record.' } });
+          await this.holdAction(t, r.action);
+        } else if (r.for === 'person') {
+          await this.newTask(run, { step, kind: 'inbox', title: r.title, adhoc: { instructions: r.instructions, route: r.role }, extra: { role: r.role } });
+        } else {
+          await this.newTask(run, { step, kind: 'agent_task', title: r.title, adhoc: { instructions: r.instructions, doneWhen: r.done_checks ?? [], output: { type: 'json' }, route: 'pursue', by } });
+        }
+      }
+      return;
+    }
+    if (asked.some((t) => !CLOSED.has(t.status))) return;
+    if (out.next_turn_after && this.now() < new Date(last.lastActivityAt).getTime() + parseDuration(out.next_turn_after)) return;
+
+    // Evidence, not the agent, decides when the goal is met.
+    const checks = await runChecks(goal.done_when, out.result ?? {}, { input: run.input, sources: this.sources, judge: this.judge });
+    const failed = checks.filter((c) => !c.pass).map((c) => `${c.name}: ${c.detail ?? 'failed'}`);
+    if (!failed.length) {
+      await this.append({ type: 'outcome.observed', subject: run.id, writer: 'runtime:verifier', test: run.test, body: { playrun: run.id, outcome: 'done_when', met: true, detail: 'the goal is met' } });
+      return;
+    }
+    if (n >= goal.max_turns) {
+      await this.append({ type: 'outcome.observed', subject: run.id, writer: 'runtime:verifier', test: run.test, body: { playrun: run.id, outcome: 'done_when', met: false, detail: failed.join('; ') } });
+      await this.newTask(run, { step: 'owner', kind: 'inbox', title: `Goal not met after ${n} turns: ${goal.title}`, adhoc: { instructions: failed.join('\n') } });
+      return void (await fail(`the goal was not met after ${n} turns`));
+    }
+    await this.createTurn(run, goal, n + 1, failed);
+  }
+
+  /** The goal is met: the owner reviews the first runs; after enough met runs, an agent writes the approach down as a play. */
+  private async finishGoalRun(run: PlayRunView, goal: Goal): Promise<void> {
+    const end = () => this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, status: 'done' } });
+    const goalRuns = Object.values(this.state.playruns).filter((r) => !r.test && !r.play && r.goal === goal.id);
+    const finished = goalRuns.filter((r) => r.status === 'done');
+    const review = Object.values(this.state.tasks).find((t) => t.playrun === run.id && t.step === 'review');
+    if (!run.test && (review || finished.length < goal.runs_reviewed_by_owner)) {
+      if (!review) {
+        const last = this.turnsOf(run).at(-1);
+        await this.newTask(run, { step: 'review', kind: 'inbox', title: `Review run ${finished.length + 1} of ${goal.runs_reviewed_by_owner}: ${goal.title}`, adhoc: {}, extra: { item: (last?.output as TurnOutput | undefined)?.result } });
+        return;
+      }
+      if (review.status === 'cancelled') return void (await this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', body: { playrun: run.id, status: 'failed', reason: 'the owner did not accept the result' } }));
+      if (review.status !== 'done') return;
+    }
+    await end();
+    await this.refresh();
+    const met = Object.values(this.state.playruns).filter((r) => !r.test && !r.play && r.goal === goal.id && r.status === 'done' && r.outcomes.done_when?.met);
+    const writing = Object.values(this.state.tasks).some((t) => t.goal === goal.id && t.step === 'write-play' && t.status !== 'cancelled' && t.status !== 'failed');
+    if (!goal.play && met.length >= goal.propose_play_after && !writing) {
+      const task = newId('task');
+      await this.append({
+        type: 'task.created',
+        subject: task,
+        writer: 'runtime:loop',
+        body: {
+          task,
+          goal: goal.id,
+          step: 'write-play',
+          kind: 'plan',
+          title: `Write the approach for "${goal.title}" as a play`,
+          input: {
+            input: goal.input,
+            adhoc: {
+              runs: met.map((r) => r.id),
+              route: 'plan',
+              doneWhen: goal.done_when,
+              instructions: `These ${met.length} runs met the goal; their history is in your material. Write the approach they took as a play, with steps from the core's step library (agent_task, action, call_source, compute, wait, inbox). Return {title, steps}. Each agent task needs done_checks, chase_after and give_up_after. The owner approves it before it replaces goal-led work. Skills you may name: ${Object.keys(this.ws.skills).join(', ')}.`,
+            },
+          },
+        },
+      });
+    }
+  }
+
+  /** A written play goes to the owner as a proposed change: compiled, replayed, then approved like any other. */
+  private async proposeWrittenPlay(task: TaskView): Promise<void> {
+    const play = ((await this.refresh(), this.state.tasks[task.id]).output as { play?: Play } | undefined)?.play;
+    const goal = this.ws.goals[task.goal ?? '']?.def;
+    if (!play || !goal) return;
+    const { Changes } = await import('./changes.js');
+    const runs = (adhocOf(task)?.runs ?? []).length;
+    new Changes(this).proposeNew(play, `Save the approach for "${goal.title}" as a play`, `${runs} runs of goal-led work met the goal and were accepted by the owner.`, goal.id);
+  }
+
+  /** The history of goal-led work, read from the ledger: the memory belongs to the work, not to the agent. */
+  goalHistory(run: PlayRunView): Record<string, unknown> {
+    const tasks = Object.values(this.state.tasks).filter((t) => t.playrun === run.id);
+    return {
+      goal: run.goal,
+      plan: this.planOf(run),
+      turns: this.turnsOf(run).filter((t) => CLOSED.has(t.status)).map((t) => {
+        const out = (t.output ?? {}) as TurnOutput;
+        return {
+          turn: Number(t.step.slice(5)),
+          status: t.status,
+          note: out.note,
+          result: out.result,
+          failed: (t.input as { failed?: string[] }).failed ?? [],
+          requests: tasks
+            .filter((r) => r.step.startsWith(`${t.step}.`))
+            .map((r) => ({ title: r.title, kind: r.kind, status: r.status, action: r.pendingAction?.action, output: r.output, reason: r.closeReason, notes: r.notes.map((x) => x.note).filter(Boolean) })),
+        };
+      }),
+    };
+  }
+
+  /** Checks for work with no play step behind it: a turn's shape, a gap's answer, or the checks the asking agent named. */
+  private async verifyAdhoc(task: TaskView, attempt: AttemptView): Promise<{ pass: boolean; checks: CheckResult[]; breach: boolean }> {
+    const adhoc = adhocOf(task) ?? {};
+    // The same output and breach checks as any agent task, with this task's own brief.
+    const base = await this.verifier.verifyTask(task, attempt, { output: adhoc.output ?? { type: 'json' }, done_checks: /^turn-\d+$/.test(task.step) ? [] : (adhoc.doneWhen ?? []) } as unknown as AgentTaskStep, (task.input as { input: Record<string, unknown> }).input);
+    if (!/^turn-\d+$/.test(task.step)) return base;
+    const run = this.state.playruns[task.playrun ?? ''];
+    const plan = run ? this.planOf(run) : undefined;
+    const out = (attempt.submissions.at(-1)?.output ?? {}) as TurnOutput;
+    const problems: string[] = [];
+    for (const [i, r] of (Array.isArray(out.requests) ? out.requests : out.requests === undefined ? [] : [null]).entries()) {
+      const at = `request ${i + 1}`;
+      if (!r || typeof r !== 'object') problems.push(`${at}: not a request`);
+      else if (r.type === 'action') {
+        if (!r.action?.kind || typeof r.action.params !== 'object') problems.push(`${at}: an action needs {kind, params}`);
+        else if (!(plan?.actions ?? []).includes(r.action.kind)) problems.push(`${at}: ${r.action.kind} is not in the approved plan`);
+        if (!r.verify || !CHECKS[String(r.verify.check)]) problems.push(`${at}: an action needs verify, a check VALOR can run`);
+      } else if (r.type === 'task') {
+        if (!r.title) problems.push(`${at}: a task needs a title`);
+        if (r.for === 'person' && !this.ws.access.roles[r.role]) problems.push(`${at}: no role ${r.role}`);
+        if (r.for !== 'person' && r.for !== 'agent') problems.push(`${at}: for is person or agent`);
+      } else problems.push(`${at}: type is action or task`);
+    }
+    if (out.next_turn_after !== undefined) {
+      try {
+        parseDuration(out.next_turn_after);
+      } catch {
+        problems.push(`next_turn_after: "${out.next_turn_after}" is not a duration`);
+      }
+    }
+    const checks = [...base.checks, { name: 'turn_shape', pass: !problems.length, detail: problems.join('; ') || 'requests and timing readable' }];
+    return { pass: checks.every((c) => c.pass), checks, breach: base.breach };
+  }
+
+  /** No rule in the play covers this case: an agent decides it (or a person, when the play says so). */
+  private async openGap(run: PlayRunView, play: Play, step: ComputeStep, facts: Record<string, unknown>): Promise<void> {
+    const goal = this.ws.goals[run.goal]?.def;
+    const results = (step.table ?? []).map((r) => Object.keys(r.result ?? {}));
+    const fields = results.length ? results.reduce((a, b) => a.filter((k) => b.includes(k))) : [];
+    const instructions = [
+      `The play "${play.title}" has no rule for this case at step "${step.title ?? step.id}". Decide it as its rules would, aiming at the goal${goal ? ` "${goal.title}"` : ''}.`,
+      `Facts: ${JSON.stringify(facts)}`,
+      `The rules: ${JSON.stringify(step.table ?? [])}`,
+      `Return the fields a rule returns (${fields.join(', ') || 'none'}) and reason: why.`,
+    ].join('\n');
+    await this.newTask(run, {
+      step: step.id,
+      kind: step.on_gap === 'person' ? 'inbox' : 'agent_task',
+      title: `No rule covers this case: ${step.title ?? step.id}`,
+      adhoc: { instructions, output: { type: 'json', fields: [...fields, 'reason'] }, doneWhen: [], route: 'gap' },
+      extra: { facts },
+    });
+  }
+
   // ---- tasks ----------------------------------------------------------------
 
   stepOf(task: TaskView): Step | undefined {
@@ -490,10 +777,9 @@ export class Engine implements RuntimeContext {
     if (task.status === 'awaiting_approval') {
       if (!decision || (decision.target !== 'action' && decision.target !== 'plan')) return;
       if (task.kind === 'plan' && decision.decision === 'approve' && decision.actionHash === task.pendingAction?.hash) {
-        const play = task.pendingAction!.action.params.play as Play;
-        const goal = this.ws.goals[task.goal ?? '']?.def;
-        const playrun = await this.startPlay(play, task.goal ?? '', goal?.input ?? {}, decision.by);
-        await this.append({ type: 'task.closed', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, status: 'done', output: { play, playrun } } });
+        const plan = task.pendingAction!.action.params.plan as GoalPlan;
+        const playrun = await this.startGoalRun(task.goal ?? '', task.id, decision.by);
+        await this.append({ type: 'task.closed', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, status: 'done', output: { plan, playrun } } });
         return;
       }
       if (decision.decision === 'reject' || decision.actionHash !== task.pendingAction?.hash) {
@@ -533,11 +819,15 @@ export class Engine implements RuntimeContext {
   private candidates(task: TaskView, step: Step | undefined): string[] {
     const only = task.playrun ? this.actorOverride.get(task.playrun) : undefined;
     if (only) return this.agentDef(only) ? [only] : [];
+    // An action an agent asked for is done by that agent, with its own tools, once a person approves it.
+    const by = adhocOf(task)?.by;
+    if (by && task.kind === 'action') return this.agentDef(by) ? [by] : [];
     const want = step && 'actor' in step ? step.actor : 'any';
-    const stepId = task.kind === 'plan' ? 'plan' : task.step;
+    const stepId = task.kind === 'plan' ? 'plan' : (adhocOf(task)?.route ?? task.step);
     return Object.values(this.ws.agents)
       .map((a) => a.def)
       .filter((a) => (a.handles.includes(stepId) || a.handles.includes('*')) && (want === 'any' || a.kind === want))
+      .filter((a) => !by || `${a.kind}:${a.id}` !== by) // work an agent asked for goes to another agent
       .sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id))
       .map((a) => `${a.kind}:${a.id}`)
       .sort((a, b) => Number(b === this.firstFor(task)) - Number(a === this.firstFor(task)));
@@ -562,18 +852,25 @@ export class Engine implements RuntimeContext {
 
     if (current && (current.status === 'running' || current.status === 'submitted')) {
       if (current.status === 'submitted') {
+        const adhoc = adhocOf(task);
         const result =
           task.kind === 'plan'
-            ? this.verifyPlan(task, current.submissions.at(-1)?.output)
+            ? task.step === 'write-play'
+              ? this.verifyWrittenPlay(task, current.submissions.at(-1)?.output)
+              : this.verifyPlan(task, current.submissions.at(-1)?.output)
             : task.kind === 'action'
-              ? await this.verifier.verifyAction(task, current, step as ActionStep)
-              : await this.verifier.verifyTask(task, current, step as AgentTaskStep, (task.input as { input: Record<string, unknown> }).input);
+              ? await this.verifier.verifyAction(task, current, (step ?? { verify: adhoc?.verify }) as ActionStep)
+              : step && !adhoc
+                ? await this.verifier.verifyTask(task, current, step as AgentTaskStep, (task.input as { input: Record<string, unknown> }).input)
+                : await this.verifyAdhoc(task, current);
         await this.append({ type: 'verdict.recorded', subject: task.id, writer: 'runtime:verifier', test: task.test, body: { task: task.id, attempt: current.id, pass: result.pass, checks: result.checks, breach: result.breach || undefined } });
         const failed = result.checks.filter((c) => !c.pass).map((c) => `${c.name}: ${c.detail ?? 'failed'}`);
         await this.append({ type: 'attempt.ended', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, attempt: current.id, status: result.pass ? 'passed' : result.breach ? 'breach' : 'failed', reason: failed.join('; ') || undefined } });
-        if (result.pass && task.kind === 'plan') {
-          const action = { kind: 'plan.adopt', params: { play: (result as { play?: Play }).play } };
-          await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, kind: 'awaiting_approval', action, actionHash: actionHash(action), guard: 'plans', note: 'The owner approves the plan before it runs' } });
+        if (result.pass && task.kind === 'plan' && task.step !== 'write-play') {
+          const plan = (result as { plan?: GoalPlan }).plan!;
+          const action = { kind: 'plan.adopt', params: { plan } };
+          const guards = plan.actions.map((k) => `${k}: ${plan.guards[k]?.join('; ') || 'no guard'}`).join(' · ');
+          await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, kind: 'awaiting_approval', action, actionHash: actionHash(action), guard: 'plans', note: `The owner approves the plan before the work starts. Outside actions: ${guards || 'none'}` } });
           return;
         }
         if (result.pass) {
@@ -585,7 +882,9 @@ export class Engine implements RuntimeContext {
             const record = await this.records.write(task, step, output);
             output = { ...(output as object), record };
           }
+          if (task.step === 'write-play') output = { play: (result as { play?: Play }).play };
           await this.append({ type: 'task.closed', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, status: 'done', output } });
+          if (task.step === 'write-play') await this.proposeWrittenPlay(task);
           return;
         }
       } else {
@@ -625,16 +924,29 @@ export class Engine implements RuntimeContext {
     this.invoke(task, attempt, next, handoff);
   }
 
-  /** A plan is checked like any other work: it must be a play the compiler accepts. */
-  verifyPlan(task: TaskView, output: unknown): { pass: boolean; checks: CheckResult[]; breach: boolean; play?: Play } {
+  /** A plan is checked like any other work: an approach in words, and the outside actions it expects (with the guards on each). */
+  verifyPlan(task: TaskView, output: unknown): { pass: boolean; checks: CheckResult[]; breach: boolean; plan?: GoalPlan } {
+    const o = (output ?? {}) as { approach?: unknown; actions?: unknown };
+    const problems: string[] = [];
+    if (typeof o.approach !== 'string' || !o.approach.trim()) problems.push('approach: say in words how you will reach the goal');
+    if (!Array.isArray(o.actions) || o.actions.some((x) => typeof x !== 'string')) problems.push('actions: list the kinds of outside action you expect to take (an empty list if none)');
+    if (problems.length) return { pass: false, breach: false, checks: [{ name: 'plan_shape', pass: false, detail: problems.join('; ') }] };
+    const actions = [...new Set(o.actions as string[])];
+    const guards = Object.fromEntries(actions.map((k) => [k, guardsFor(this.ws, k).map((g) => `${g.title} (${g.action.replace('_', ' ')})`)]));
+    const plan: GoalPlan = { approach: String(o.approach).trim(), actions, guards };
+    const named = actions.map((k) => `${k}: ${guards[k].length ? guards[k].join('; ') : 'no guard'}`).join(' · ');
+    return { pass: true, breach: false, checks: [{ name: 'plan_shape', pass: true, detail: 'an approach and its actions' }, { name: 'guards', pass: true, detail: named || 'no outside actions' }], plan };
+  }
+
+  /** A play written from verified runs: it must be a play the compiler accepts. */
+  verifyWrittenPlay(task: TaskView, output: unknown): { pass: boolean; checks: CheckResult[]; breach: boolean; play?: Play } {
     const goal = this.ws.goals[task.goal ?? '']?.def;
     const o = (output ?? {}) as { title?: string; steps?: unknown[] };
     const inputs = Object.fromEntries(Object.entries(goal?.input ?? {}).map(([k, v]) => [k, { type: typeof v === 'number' ? 'number' : 'string', required: false, default: v }]));
-    const parsed = Play.safeParse({ id: `${task.goal}-plan`, version: 1, title: o.title ?? `Plan for ${task.goal}`, inputs, steps: o.steps, outcomes: [], first_runs_reviewed: goal?.runs_reviewed_by_owner ?? 3 });
-    if (!parsed.success) return { pass: false, breach: false, checks: [{ name: 'plan_shape', pass: false, detail: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') }] };
+    const parsed = Play.safeParse({ id: `${task.goal}-play`, version: 1, title: o.title ?? goal?.title ?? String(task.goal), inputs, steps: o.steps, outcomes: [], first_runs_reviewed: 0 });
+    if (!parsed.success) return { pass: false, breach: false, checks: [{ name: 'play_shape', pass: false, detail: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') }] };
     const errors = compilePlay(this.ws, parsed.data).filter((d) => d.severity === 'error');
-    const checks: CheckResult[] = [{ name: 'plan_compiles', pass: !errors.length, detail: errors.map((e) => `${e.where}: ${e.message}`).join('; ') || 'compiles' }];
-    return { pass: !errors.length, breach: false, checks, play: parsed.data };
+    return { pass: !errors.length, breach: false, checks: [{ name: 'play_compiles', pass: !errors.length, detail: errors.map((e) => `${e.where}: ${e.message}`).join('; ') || 'compiles' }], play: parsed.data };
   }
 
   brief(task: TaskView, attempt: string, handoff?: string): Brief {
@@ -643,6 +955,7 @@ export class Engine implements RuntimeContext {
     const item = (task.input as { item?: unknown }).item;
     const goal = task.goal ? this.ws.goals[task.goal]?.def : undefined;
     const skill = step && 'skill' in step && step.skill ? this.ws.skills[step.skill] : undefined;
+    const adhoc = adhocOf(task);
     return {
       workspace: this.workspace,
       task: task.id,
@@ -650,14 +963,16 @@ export class Engine implements RuntimeContext {
       kind: task.kind,
       title: task.title,
       instructions:
-        task.kind === 'plan'
-          ? `Plan how to reach this goal as steps from the core's step library (agent_task, action, call_source, compute, wait, inbox). Return {title, steps}. Each agent task needs done_checks, chase_after and give_up_after. The goal is done when: ${JSON.stringify(goal?.done_when ?? [])}. Skills you may name: ${Object.keys(this.ws.skills).join(', ')}.`
-          : [skill?.body.trim(), step && 'instructions' in step ? step.instructions : undefined].filter(Boolean).join('\n\n'),
+        task.kind === 'plan' && task.step !== 'write-play'
+          ? planInstructions(this.ws, goal)
+          : adhoc?.instructions ?? [skill?.body.trim(), step && 'instructions' in step ? step.instructions : undefined].filter(Boolean).join('\n\n'),
       input,
       item,
-      output: step?.kind === 'agent_task' ? { type: step.output.type, fields: step.output.fields } : undefined,
+      output: step?.kind === 'agent_task' ? { type: step.output.type, fields: step.output.fields } : adhoc?.output,
       doneWhen:
-        task.kind === 'plan'
+        adhoc?.doneWhen
+          ? adhoc.doneWhen
+          : task.kind === 'plan'
           ? (goal?.done_when ?? [])
           : step?.kind === 'agent_task'
             ? (render(step.done_checks, { ...input, input, item }) as Brief['doneWhen'])
@@ -677,6 +992,9 @@ export class Engine implements RuntimeContext {
 
   /** The context pack: what the step asks VALOR to read from sources for the actor. Read-only. */
   async material(task: TaskView): Promise<Record<string, unknown> | undefined> {
+    const run = task.playrun ? this.state.playruns[task.playrun] : undefined;
+    if (run && !run.play && /^turn-\d+$/.test(task.step)) return this.goalHistory(run);
+    if (task.step === 'write-play') return { runs: ((adhocOf(task)?.runs as string[]) ?? []).map((id) => this.goalHistory(this.state.playruns[id])) };
     const step = this.stepOf(task);
     if (!step || step.kind !== 'agent_task' || !step.context.length) return undefined;
     const input = (task.input as { input?: Record<string, unknown> }).input ?? {};

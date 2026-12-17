@@ -70,7 +70,7 @@ export function evalFacts(facts: Record<string, unknown>, ctx: Record<string, un
   return out;
 }
 
-/** Read a decision table: the first row whose conditions all hold wins. */
+/** Read a decision table: the first row whose conditions all hold wins. A table with no default row can leave a case uncovered: that is a gap (see findRow). */
 export function decide(table: DecisionRow[], facts: Record<string, unknown>): { row: number; result: Record<string, unknown>; facts: Record<string, unknown> } {
   for (const [i, row] of table.entries()) {
     if (row.default || Object.entries(row.when ?? {}).every(([k, c]) => compare(facts[k], c))) {
@@ -78,4 +78,9 @@ export function decide(table: DecisionRow[], facts: Record<string, unknown>): { 
     }
   }
   throw new Error('no row matched and the table has no default row');
+}
+
+/** The matching row, or null when no row covers this case (a gap, for an agent or a person to decide). */
+export function findRow(table: DecisionRow[], facts: Record<string, unknown>): ReturnType<typeof decide> | null {
+  return table.some((row) => row.default || Object.entries(row.when ?? {}).every(([k, c]) => compare(facts[k], c))) ? decide(table, facts) : null;
 }

@@ -99,7 +99,7 @@ export function compilePlay(ws: Workspace, play: Play): Diagnostic[] {
       const table = step.table ?? [];
       const facts = new Set(Object.keys(step.facts ?? {}));
       if (!table.length) err(step.id, 'decide needs a table');
-      else if (!table.at(-1)!.default) err(step.id, 'the last row of a decision table must be the default row (default: true), so every case gets an answer');
+      else if (!table.at(-1)!.default) warn(step.id, `no default row: a case no row covers goes to ${step.on_gap === 'person' ? 'a person' : 'an agent'} (on_gap)`);
       table.forEach((row, i) => {
         if (row.default && i !== table.length - 1) err(step.id, `row ${i + 1} is a default row before the end: the rows after it can never match`);
         if (!row.default && !Object.keys(row.when ?? {}).length) err(step.id, `row ${i + 1} has no conditions and is not the default row`);

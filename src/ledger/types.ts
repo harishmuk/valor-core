@@ -32,6 +32,8 @@ export const bodySchemas = {
     trigger: z.object({ listener: z.string(), key: z.string() }).optional(),
     /** An actor to try first on the steps it handles (after that, the usual ranking applies). */
     first: z.string().optional(),
+    /** A goal run without a play: the plan task whose approved plan it follows. */
+    plan: z.string().optional(),
   }),
   'playrun.step': z.object({
     playrun: z.string(),

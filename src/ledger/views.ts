@@ -63,6 +63,8 @@ export interface PlayRunView {
   startedBy: string;
   trigger?: { listener: string; key: string };
   first?: string;
+  /** A goal run without a play: the plan task whose approved plan it follows. */
+  plan?: string;
   test: boolean;
 }
 
@@ -156,6 +158,7 @@ export function apply(s: State, e: Entry): State {
         startedBy: b.startedBy,
         trigger: b.trigger,
         first: b.first,
+        plan: b.plan,
         test: e.test,
       };
       break;

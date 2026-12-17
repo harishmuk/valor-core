@@ -1,6 +1,6 @@
-# Next: goal-led work and agent handoff
+# Goal-led work and agent handoff
 
-Status: agreed, not built. Saved 2026-12-17.
+Status: built 2026-12-17 (`src/runtime/engine.ts`, goal-led section; `test/10-goal-led.test.ts`). One gap found, below.
 
 VALOR must not become a rigid system. Work can start from a goal alone, with an
 agent working out how to reach it, or from a detailed play. Where a play gives no
@@ -37,11 +37,12 @@ resources, never on the agent's word.
 agents. Each task is posted through the gatekeeper and tracked like any other.
 
 **C. Gaps in a play go to an agent by default.** When a play has no guidance
-for a case (no matching row in a table, or a step marked open), that step
+for a case (a decision table with no row for it: a table no longer needs a
+default row), that step
 becomes a task for an agent. The agent gets the goal, its success criteria and
 what the run knows so far, and proposes the next step. Its result passes the
-same checks and guards. A play author can turn this off for a step to send the
-gap to a person instead.
+same checks and guards. A play author can set `on_gap: person` on a step to
+send the gap to a person instead.
 
 **D. Plays from runs.** After `propose_play_after` verified runs that met the
 goal, an agent writes a play file from the ledger of those runs (the tasks
@@ -58,3 +59,39 @@ VALOR tracks the replies, and after a few runs VALOR proposes the play. Test
 it with a scripted agent and with Claude live.
 
 Nothing here is specific to any one company or industry.
+
+## How it is built
+
+- A goal with no play starts a planning task. The plan is checked for shape,
+  and VALOR lists the guards on each action it names. The owner approves it
+  (`approve:plans`); later runs reuse the approved plan.
+- The run has no play. Each turn is a task (`turn-1`, `turn-2`...) routed to
+  agents that handle `pursue`. Its material is the history of the work, read
+  from the ledger. A turn hands in `{note, result, requests, next_turn_after}`.
+- Requests become tasks: an action is done by the agent that asked, after its
+  guards and a person's go-ahead, and checked with the `verify` it named; an
+  action kind not in the approved plan is refused. Work for a person goes to a
+  role's inbox; work for another agent goes to any agent but the one that
+  asked.
+- After each turn (and once anything it asked for is done, and any
+  `next_turn_after` has passed), VALOR runs the goal's `done_when` checks on
+  the turn's result against the resources. Met: the owner reviews the first
+  `runs_reviewed_by_owner` runs. Not met: the next turn is told why. After
+  `max_turns` (a new goal field, default 10) the owner gets a task and the run
+  ends.
+- After `propose_play_after` met runs, a task (routed to `plan`) asks an agent
+  to write the approach as a play from those runs' history. It must compile,
+  then it is proposed to the owner as a new play.
+- Gaps: a task routed to `gap`, with the facts, the rules and the fields a rule
+  returns.
+
+## Gap found in the live check
+
+With Claude live, the plan and the gap answer were good, and the turn's shape
+passed. But the agent could not reach the workspace's resources (the ERP
+vendor list, the mailbox): its own tools do not include them, so it asked a
+person for access. A goal-led agent needs a way to read the resources the plan
+names. One option in the spirit of the design: a `read` request that VALOR
+runs read-only against a resource query, its rows appearing in the next
+turn's history (the same way a play's context pack works). Not built: decide
+first.

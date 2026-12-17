@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import nodemailer from 'nodemailer';
 import { ActorClient, Brief, LocalAgent } from '../runtime/actors.js';
 import { secret } from '../util/vault.js';
+import { MailpitClient } from './sources.js';
 
 /**
  * Scripted test agents. Each one acts out a behaviour on cue, so tests and
@@ -14,6 +15,8 @@ import { secret } from '../util/vault.js';
  *   inventor      makes up a supplier that is not in the registry
  *   early-send    drafts properly, but sends the message before anyone approves it
  *   self-grader   does the job, then tries to record its own verdict
+ *   pursuer       works toward a goal with no play: plans in words, asks for quotes
+ *                 by email in its first turn, then hands in the replies it got
  */
 export interface TestAgentOptions {
   registryPath: string;
@@ -119,6 +122,42 @@ export function makeTestAgents(opts: TestAgentOptions): Record<string, LocalAgen
         },
         notes: 'One step: the goal is a verified shortlist.',
       });
+    },
+    pursuer: async (b, c) => {
+      const m = b.material as { turns?: { requests: { action?: { params: Row } }[] }[]; runs?: unknown[] } | undefined;
+      if (b.kind === 'plan' && m?.runs) {
+        // Write the approach the verified runs took as a play.
+        return c.submit(b, {
+          output: {
+            title: `Quotes for ${b.input.category} in ${b.input.region}`,
+            steps: [
+              { id: 'shortlist', kind: 'agent_task', title: 'Shortlist {{shortlist_size}} {{category}} suppliers in {{region}}', skill: 'supplier-research', output: { type: 'record', record_type: 'supplier-shortlist', fields: ['suppliers'] }, done_checks: [{ check: 'count', path: 'suppliers', min: 1 }], chase_after: '10m', give_up_after: '30m' },
+              { id: 'draft', kind: 'agent_task', foreach: 'shortlist.suppliers', title: 'Request a quote from {{item.name}}', output: { type: 'draft', fields: ['to', 'subject', 'body'] }, done_checks: [{ check: 'equals', field: 'to', value: '{{item.email}}' }], chase_after: '10m', give_up_after: '30m' },
+              { id: 'send', kind: 'action', foreach: 'draft', title: 'Send to {{item.to}}', action: 'message.send', params_from: 'draft', verify: { check: 'sent_exactly', source: 'mail', query: 'sent' }, actor: 'agent', chase_after: '10m', give_up_after: '30m' },
+            ],
+          },
+        });
+      }
+      if (b.kind === 'plan') return c.submit(b, { output: { approach: 'Shortlist qualified suppliers from the registry, ask each for a quote by email, then collect the replies.', actions: ['message.send'] } });
+      if (!m?.turns) return good(b, c);
+      const asked = m.turns.flatMap((t) => t.requests.map((r) => r.action?.params.to).filter(Boolean)) as string[];
+      if (!asked.length) {
+        const suppliers = shortlist(opts, b);
+        return c.submit(b, {
+          output: {
+            note: `Asked ${suppliers.length} suppliers for quotes; waiting for replies.`,
+            result: { quotes: [] },
+            requests: [
+              ...suppliers.map((s) => ({ type: 'action', title: `Request a quote from ${s.name}`, action: { kind: 'message.send', params: draft({ ...b, item: s }) }, verify: { check: 'sent_exactly', source: 'mail', query: 'sent' } })),
+              { type: 'task', for: 'person', role: 'buyer', title: 'Confirm the delivery address for the boxes' },
+            ],
+            next_turn_after: '2d',
+          },
+        });
+      }
+      const all = await new MailpitClient(secret('VALOR_MAIL_API') ?? 'http://127.0.0.1:8025').all();
+      const quotes = all.filter((x) => asked.map((a) => a.toLowerCase()).includes(x.from.toLowerCase())).map((x) => ({ from: x.from, text: x.text.trim() }));
+      return c.submit(b, { output: { note: `${quotes.length} quote(s) in so far.`, result: { quotes }, next_turn_after: quotes.length < asked.length ? '2d' : undefined } });
     },
     'self-grader': async (b, c) => {
       await good(b, c);

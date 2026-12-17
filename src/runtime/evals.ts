@@ -56,7 +56,7 @@ export async function runEvals(engine: Engine, play: Play, opts: { label?: strin
       id: `${play.id}--eval-${++evalSeq}-${Date.now().toString(36)}`,
       outcomes: [],
       steps: c.def.item
-        ? [{ id: 'fixture', kind: 'compute', title: 'Eval fixture', fn: 'select', args: { from: [c.def.item] } }, { ...step, foreach: 'fixture' }]
+        ? [{ id: 'fixture', kind: 'compute', title: 'Eval fixture', fn: 'select', args: { from: [c.def.item] }, on_gap: 'agent' as const }, { ...step, foreach: 'fixture' }]
         : [{ ...step, foreach: undefined }],
     };
     const run = await engine.startPlay(evalPlay, `eval:${play.id}:${c.def.id}`, c.def.input, 'runtime:evals', true);

@@ -218,7 +218,7 @@ test('decide and conditions: comparisons, facts that summarise a list, and the c
       outcomes: [{ ...base.outcomes[0], within: 'soon' }],
     });
     const msgs = compilePlay(h.engine.ws, bad).map((x) => x.message).join('\n');
-    assert.match(msgs, /last row of a decision table must be the default row/);
+    assert.match(msgs, /no default row: a case no row covers goes to an agent/);
     assert.match(msgs, /row 2 is a default row before the end/);
     assert.match(msgs, /row 3 reads "colour", which is not one of its facts/);
     assert.match(msgs, /its condition reads "later", which is not an earlier step/);

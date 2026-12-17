@@ -85,13 +85,11 @@ Nothing here is specific to any one company or industry.
 - Gaps: a task routed to `gap`, with the facts, the rules and the fields a rule
   returns.
 
-## Gap found in the live check
+## Live check
 
-With Claude live, the plan and the gap answer were good, and the turn's shape
-passed. But the agent could not reach the workspace's resources (the ERP
-vendor list, the mailbox): its own tools do not include them, so it asked a
-person for access. A goal-led agent needs a way to read the resources the plan
-names. One option in the spirit of the design: a `read` request that VALOR
-runs read-only against a resource query, its rows appearing in the next
-turn's history (the same way a play's context pack works). Not built: decide
-first.
+With Claude live, the plan, the turn's shape and the gap answer were good. The
+agent could not reach the example's ERP or mailbox, because it had not been
+given its own access to them. That is the agent's setup, not VALOR's job:
+agents act with their own tools and their own access, which the company grants
+and controls; VALOR's read access (the vault) is for its own checks and a
+play's context, never a way for agents to reach data.

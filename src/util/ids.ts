@@ -31,3 +31,8 @@ export function parseDuration(text: string | number | undefined, fallbackMs = 0)
   const unit = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as 'ms'];
   return n * unit;
 }
+
+/** An id that is the same every time for the same parts, so two writers creating "the same thing" collide. */
+export function stableId(prefix: string, ...parts: string[]): string {
+  return `${prefix}_${createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 10)}`;
+}

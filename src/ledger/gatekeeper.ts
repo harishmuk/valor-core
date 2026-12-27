@@ -14,6 +14,16 @@ export class RefusedError extends Error {
   }
 }
 
+/**
+ * Another writer got there first: the history for this subject moved on since
+ * the writer last read it. Not a refusal (nothing is recorded): re-read and retry.
+ */
+export class ConflictError extends Error {
+  constructor(public readonly reason: string, public readonly entry: NewEntry) {
+    super(`Conflict on ${entry.type} for ${entry.subject}: ${reason}`);
+  }
+}
+
 const RUNTIME_WRITERS: Partial<Record<EntryType, string[]>> = {
   'playrun.started': ['runtime:loop', 'runtime:listeners', 'runtime:evals'],
   'playrun.step': ['runtime:loop'],
@@ -61,17 +71,23 @@ export class Ledger {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await this.serialize(client, e.workspace);
       const reason = await this.check(client, e);
       if (reason) {
         await client.query('ROLLBACK');
         await this.recordRefusal(e, reason);
         throw new RefusedError(reason, e);
       }
+      const conflict = await this.conflict(client, e);
+      if (conflict) {
+        await client.query('ROLLBACK');
+        throw new ConflictError(conflict, e);
+      }
       const entry = await this.insert(client, e);
       await client.query('COMMIT');
       return entry as Entry<T>;
     } catch (err) {
-      if (!(err instanceof RefusedError)) await client.query('ROLLBACK').catch(() => {});
+      if (!(err instanceof RefusedError) && !(err instanceof ConflictError)) await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -90,9 +106,41 @@ export class Ledger {
     return { seq, at, workspace: e.workspace, type: e.type, subject: e.subject, writer: e.writer, test: e.test ?? false, body: e.body };
   }
 
+  /**
+   * Coordination between writers that run side by side (several runtime workers):
+   * a write made on stale history for its subject, or a second run started for
+   * the same listener item. Serialized per key with transaction-scoped locks.
+   */
+  private async conflict(client: pg.PoolClient, e: NewEntry): Promise<string | null> {
+    if (e.expect !== undefined) {
+      const r = await client.query('SELECT max(seq) AS seq FROM entries WHERE workspace=$1 AND subject=$2', [e.workspace, e.subject]);
+      const last = r.rows[0]?.seq == null ? 0 : Number(r.rows[0].seq);
+      if (last > e.expect) return `history for ${e.subject} moved on (entry ${last} is newer than ${e.expect})`;
+    }
+    const trigger = e.type === 'playrun.started' ? (e.body as { trigger?: { listener: string; key: string } }).trigger : undefined;
+    if (trigger) {
+      const r = await client.query(
+        `SELECT 1 FROM entries WHERE workspace=$1 AND type='playrun.started' AND body->'trigger'->>'listener'=$2 AND body->'trigger'->>'key'=$3 LIMIT 1`,
+        [e.workspace, trigger.listener, trigger.key],
+      );
+      if (r.rowCount) return `listener ${trigger.listener} already started a run for ${trigger.key}`;
+    }
+    return null;
+  }
+
+  /**
+   * Writes to one workspace go one at a time, so entries commit in seq order and a
+   * reader that reads "everything after seq N" never skips one that committed late.
+   */
+  private async serialize(client: pg.PoolClient, workspace: string): Promise<void> {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`valor-ws:${workspace}`]);
+  }
+
   private async recordRefusal(e: NewEntry, reason: string): Promise<void> {
     const client = await this.pool.connect();
     try {
+      await client.query('BEGIN');
+      await this.serialize(client, e.workspace);
       await this.insert(client, {
         workspace: e.workspace,
         type: 'write.refused',
@@ -101,6 +149,10 @@ export class Ledger {
         test: e.test,
         body: { attemptedType: String(e.type), attemptedBy: e.writer, subject: e.subject, reason },
       });
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
     } finally {
       client.release();
     }

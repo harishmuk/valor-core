@@ -179,6 +179,12 @@ export interface NewEntry<T extends EntryType = EntryType> {
   writer: string;
   test?: boolean;
   body: Body<T>;
+  /**
+   * Optional concurrency guard: the writer decided on history up to this seq.
+   * If any entry for the same subject was written after it (by someone else),
+   * the write is refused with a ConflictError and nothing is recorded.
+   */
+  expect?: number;
 }
 
 /** Writer ids: runtime:<part>, agent:<id>, service:<id>, person:<id>, gatekeeper. */

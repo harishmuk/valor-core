@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS entries_subject ON entries (workspace, subject);
 CREATE INDEX IF NOT EXISTS entries_type ON entries (workspace, type);
 CREATE INDEX IF NOT EXISTS entries_attempt ON entries ((body->>'attempt')) WHERE type = 'attempt.started';
+CREATE INDEX IF NOT EXISTS entries_trigger ON entries (workspace, (body->'trigger'->>'listener'), (body->'trigger'->>'key')) WHERE type = 'playrun.started';
 
 CREATE OR REPLACE FUNCTION entries_are_append_only() RETURNS trigger AS $$
 BEGIN

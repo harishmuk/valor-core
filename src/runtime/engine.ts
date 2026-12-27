@@ -1,4 +1,5 @@
-import { Ledger } from '../ledger/gatekeeper.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { ConflictError, Ledger } from '../ledger/gatekeeper.js';
 import { apply, AttemptView, emptyState, fold, PlayRunView, State, TaskView } from '../ledger/views.js';
 import { Action, Entry, EntryType, NewEntry } from '../ledger/types.js';
 import { loadWorkspace, Workspace } from '../defs/loader.js';
@@ -16,10 +17,14 @@ import { AnthropicManagedApi, invokeManaged, ManagedApi } from '../adapters/mana
 import { compilePlay, guardsFor } from '../compiler/compile.js';
 import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
-import { newId, parseDuration } from '../util/ids.js';
+import { newId, parseDuration, stableId } from '../util/ids.js';
 import { conditionsHold, evalFacts, findRow } from './decide.js';
 import { CHECKS } from '../checks/index.js';
 import { playAtVersion } from '../defs/history.js';
+
+
+/** The history a tick decision was made on, plus this decision's own writes per subject. */
+const BASIS = new AsyncLocalStorage<{ seq: number; own: Map<string, number> }>();
 
 export interface EngineOptions {
   workspaceDir: string;
@@ -128,6 +133,8 @@ export class Engine implements RuntimeContext {
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly playVersions = new Map<string, Play>();
   private ticking: Promise<void> | null = null;
+  /** Writes this worker backed off from because another worker got there first. */
+  conflicts = 0;
   /** Play runs that must use one actor only (eval runs score a chosen actor). */
   readonly actorOverride = new Map<string, string>();
   private timer?: NodeJS.Timeout;
@@ -186,9 +193,29 @@ export class Engine implements RuntimeContext {
 
   async append<T extends EntryType>(e: Omit<NewEntry<T>, 'workspace'>): Promise<Entry<T>> {
     await this.refresh();
-    const entry = await this.ledger.append({ ...e, workspace: this.workspace } as NewEntry<T>);
+    // Inside a tick, runtime writes carry the history they were decided on, so a
+    // second worker that advanced the same run or task first wins and this one backs off.
+    const basis = BASIS.getStore();
+    const expect = basis && e.writer.startsWith('runtime:') ? Math.max(basis.seq, basis.own.get(e.subject) ?? 0) : undefined;
+    const entry = await this.ledger.append({ ...e, workspace: this.workspace, expect } as NewEntry<T>);
+    basis?.own.set(e.subject, entry.seq);
     await this.refresh();
     return entry;
+  }
+
+  /** Run one unit of tick work on the history as it stands now; a conflict means another worker did it. */
+  private async decided(fn: () => Promise<void>): Promise<void> {
+    try {
+      await BASIS.run({ seq: this.state.lastSeq, own: new Map() }, fn);
+    } catch (e) {
+      if (e instanceof ConflictError) {
+        this.conflicts++;
+        if (process.env.VALOR_DEBUG_CONFLICTS) console.error(`[conflict ${this.workspace.slice(-4)}] ${e.message}`);
+        await this.refresh();
+        return;
+      }
+      throw e;
+    }
   }
 
   now(): number {
@@ -283,7 +310,12 @@ export class Engine implements RuntimeContext {
           this.errors.push(`listener ${l.id}: goal ${goal.id} has no play`);
           break;
         }
-        await this.startPlay(play, goal.id, { ...goal.input, ...input }, 'runtime:listeners', false, { listener: l.id, key });
+        try {
+          await this.startPlay(play, goal.id, { ...goal.input, ...input }, 'runtime:listeners', false, { listener: l.id, key });
+        } catch (e) {
+          if (!(e instanceof ConflictError)) throw e;
+          this.conflicts++; // another worker started it
+        }
         started.add(key);
       }
     }
@@ -295,7 +327,7 @@ export class Engine implements RuntimeContext {
     for (const run of Object.values(this.state.playruns)) {
       if (run.status !== 'running') continue;
       try {
-        await this.advanceRun(run);
+        await this.decided(() => this.advanceRun(run));
       } catch (e) {
         this.errors.push(`run ${run.id}: ${(e as Error).message}`);
       }
@@ -303,7 +335,7 @@ export class Engine implements RuntimeContext {
     for (const task of Object.values(this.state.tasks)) {
       if (CLOSED.has(task.status)) continue;
       try {
-        await this.advanceTask(task);
+        await this.decided(() => this.advanceTask(task));
       } catch (e) {
         this.errors.push(`task ${task.id}: ${(e as Error).message}`);
       }
@@ -387,7 +419,10 @@ export class Engine implements RuntimeContext {
         return;
       }
       if (!st) await this.startStep(run, play, step);
-      else await this.checkStep(run, step);
+      else {
+        if (st.status === 'started') await this.ensureStepTasks(run, step);
+        await this.checkStep(this.state.playruns[run.id] ?? run, step);
+      }
       return;
     }
     await this.checkOutcomes(run, play);
@@ -396,6 +431,39 @@ export class Engine implements RuntimeContext {
   /** What templates in a step can read: the run's input, the current item, and earlier steps' outputs. */
   private runCtx(run: PlayRunView, item: unknown): Record<string, unknown> {
     return { ...run.input, input: run.input, item, steps: Object.fromEntries(Object.entries(run.steps).map(([k, v]) => [k, v.output])) };
+  }
+
+  /**
+   * Make sure a started step has one task per item (one task when it has no items),
+   * and every action task has been put through its guards. Resumable: a crash or a
+   * second worker part-way through leaves the rest to the next tick. Task ids come
+   * from the run, step and item, so two workers can't create the same task twice.
+   */
+  private async ensureStepTasks(run: PlayRunView, step: Step): Promise<void> {
+    if (step.kind !== 'agent_task' && step.kind !== 'action' && step.kind !== 'inbox') return;
+    run = this.state.playruns[run.id] ?? run; // the view as it stands, with this step's start
+    const items = this.stepItems(run, step);
+    const list = items ?? [undefined];
+    const ctxFor = (item: unknown) => this.runCtx(run, item);
+    const existing = Object.values(this.state.tasks).filter((t) => t.playrun === run.id && t.step === step.id);
+    for (const [i, item] of list.entries()) {
+      let task = existing.find((t) => (items ? t.item === i : true));
+      if (!task) {
+        const id = stableId('task', run.id, step.id, String(run.steps[step.id]?.at ?? ''), items ? String(i) : '-');
+        await this.append({
+          type: 'task.created',
+          subject: id,
+          writer: 'runtime:loop',
+          test: run.test,
+          body: { task: id, playrun: run.id, goal: run.goal, step: step.id, kind: step.kind, title: String(render(step.title, ctxFor(item))), input: { input: run.input, item }, item: items ? i : undefined },
+        });
+        task = this.state.tasks[id];
+      }
+      if (step.kind === 'action' && task.status === 'open' && !task.pendingAction && !task.goAhead) {
+        const params = step.params ? (render(step.params, ctxFor(item)) as Record<string, unknown>) : step.params_from && step.foreach?.split('.')[0] === step.params_from ? (item as Record<string, unknown>) : (run.steps[step.params_from ?? '']?.output as Record<string, unknown>);
+        await this.holdAction(task, { kind: step.action, params: params ?? {} });
+      }
+    }
   }
 
   private async startStep(run: PlayRunView, play: Play, step: Step): Promise<void> {
@@ -409,22 +477,8 @@ export class Engine implements RuntimeContext {
       case 'agent_task':
       case 'action':
       case 'inbox': {
-        const list = items ?? [undefined];
         if (items && !items.length) return void (await done([]));
-        for (const [i, item] of list.entries()) {
-          const task = newId('task');
-          await this.append({
-            type: 'task.created',
-            subject: task,
-            writer: 'runtime:loop',
-            test: run.test,
-            body: { task, playrun: run.id, goal: run.goal, step: step.id, kind: step.kind, title: String(render(step.title, ctxFor(item))), input: { input: run.input, item }, item: items ? i : undefined },
-          });
-          if (step.kind === 'action') {
-            const params = step.params ? (render(step.params, ctxFor(item)) as Record<string, unknown>) : step.params_from && step.foreach?.split('.')[0] === step.params_from ? (item as Record<string, unknown>) : (run.steps[step.params_from ?? '']?.output as Record<string, unknown>);
-            await this.holdAction(this.state.tasks[task], { kind: step.action, params: params ?? {} });
-          }
-        }
+        await this.ensureStepTasks(run, step);
         return;
       }
       case 'call_source': {
@@ -894,7 +948,7 @@ export class Engine implements RuntimeContext {
         } else {
           if (idle >= chaseMs && current.chases === 0) {
             await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, attempt: current.id, kind: 'chase', note: 'no word yet: chasing once' } });
-            this.invoke(task, current.id, current.actor, current.handoff);
+            BASIS.exit(() => this.invoke(task, current.id, current.actor, current.handoff));
           }
           return;
         }
@@ -921,7 +975,7 @@ export class Engine implements RuntimeContext {
     const handoff = ended.length ? ended.map((a) => `${a.actor}: ${a.status}${a.endReason ? ` (${a.endReason})` : ''}`).join('\n') : undefined;
     const attempt = newId('att');
     await this.append({ type: 'attempt.started', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, attempt, actor: next, handoff } });
-    this.invoke(task, attempt, next, handoff);
+    BASIS.exit(() => this.invoke(task, attempt, next, handoff));
   }
 
   /** A plan is checked like any other work: an approach in words, and the outside actions it expects (with the guards on each). */

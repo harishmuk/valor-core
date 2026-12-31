@@ -212,9 +212,11 @@ export class SourceRegistry implements Sources {
       case 'mailpit': {
         const client = new MailpitClient(resolveSecret(String(s.config.api ?? 'secret://VALOR_MAIL_API')));
         const all = await client.all();
+        const v = (k: string) => (spec[k] === undefined || spec[k] === '' ? '' : resolveSecret(String(spec[k])));
         return all
-          .filter((m) => !spec.from || norm(m.from) === norm(spec.from))
-          .filter((m) => !spec.to || m.to.map(norm).includes(norm(spec.to)))
+          .filter((m) => !v('from') || norm(m.from) === norm(v('from')))
+          .filter((m) => !v('to') || m.to.map(norm).includes(norm(v('to'))))
+          .filter((m) => !v('id') || m.id === v('id') || (m as { messageId?: string }).messageId === v('id'))
           .filter((m) => !spec.subject_contains || norm(m.subject).includes(norm(spec.subject_contains)))
           .map((m) => ({ ...m }));
       }
@@ -227,10 +229,17 @@ export class SourceRegistry implements Sources {
         return Array.isArray(j) ? j : [j];
       }
       case 'imap': {
-        // A real mailbox, read-only: { mailbox, since_days, to } -> one row per message, attachments kept as documents.
+        // A real mailbox, read-only: { mailbox, since_days, from, to, id } -> one row per message, attachments kept as documents.
         let box = this.mailboxes.get(source);
         if (!box) this.mailboxes.set(source, (box = new ImapMailbox(source, s.config as never, (f) => this.keep(f))));
-        return box.messages({ mailbox: String(spec.mailbox ?? 'INBOX'), sinceDays: Number(spec.since_days ?? 7), to: spec.to ? String(spec.to) : undefined });
+        const opt = (k: string) => (spec[k] === undefined || spec[k] === '' ? undefined : resolveSecret(String(spec[k])));
+        return box.messages({ mailbox: String(spec.mailbox ?? 'INBOX'), sinceDays: Number(spec.since_days ?? 7), from: opt('from'), to: opt('to'), id: opt('id') });
+      }
+      case 'web': {
+        // A public web page as text, by address: { url } -> [{ url, status, title, text }]. Read only.
+        const url = String(spec.url ?? '');
+        if (!/^https?:\/\//.test(url)) return [];
+        return [await fetchPage(url, Number(s.config.timeout_ms ?? 15000))];
       }
       case 'fhir': {
         // A query is { search: "Type?param={{x}}" } or { read: "Type/{{id}}" }, with optional fields to pick.
@@ -244,4 +253,40 @@ export class SourceRegistry implements Sources {
       }
     }
   }
+}
+
+/** Fetch a web page and keep its text: tags, scripts and styles dropped, entities decoded, at most 2 MB read. */
+export async function fetchPage(url: string, timeoutMs = 15000): Promise<Record<string, unknown>> {
+  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { 'user-agent': 'VALOR-verifier/1 (read-only check of a cited page)', accept: 'text/html,text/plain,*/*' } });
+  const reader = r.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+    if (size > 2_000_000) {
+      await reader.cancel();
+      break;
+    }
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  const html = /html/i.test(r.headers.get('content-type') ?? '') || /<html|<body/i.test(raw);
+  const title = html ? (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1] ?? '').trim() : '';
+  const text = html
+    ? raw
+        .replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+        .replace(/\s+/g, ' ')
+        .trim()
+    : raw;
+  return { url, status: r.status, title, text };
 }

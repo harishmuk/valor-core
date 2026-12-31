@@ -26,7 +26,7 @@ export class ImapMailbox {
     private readonly keep: Keep,
   ) {}
 
-  async messages(q: { mailbox: string; sinceDays: number; to?: string }): Promise<Record<string, unknown>[]> {
+  async messages(q: { mailbox: string; sinceDays: number; from?: string; to?: string; id?: string }): Promise<Record<string, unknown>[]> {
     const client = new ImapFlow({
       host: resolveSecret(this.cfg.host),
       port: this.cfg.port ?? 993,
@@ -52,6 +52,8 @@ export class ImapMailbox {
             this.seen.set(key, row);
           }
           if (q.to && !(row.to as string[]).some((t) => t.toLowerCase() === q.to!.toLowerCase())) continue;
+          if (q.from && String(row.from).toLowerCase() !== q.from.toLowerCase()) continue;
+          if (q.id && row.id !== q.id) continue;
           rows.push(row);
         }
       } finally {

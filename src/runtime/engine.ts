@@ -864,7 +864,17 @@ export class Engine implements RuntimeContext {
           failed: (t.input as { failed?: string[] }).failed ?? [],
           requests: tasks
             .filter((r) => r.step.startsWith(`${t.step}.`))
-            .map((r) => ({ title: r.title, kind: r.kind, status: r.status, action: r.pendingAction?.action, output: r.output, reason: r.closeReason, notes: r.notes.map((x) => x.note).filter(Boolean) })),
+            .map((r) => ({
+              title: r.title,
+              kind: r.kind,
+              status: r.status,
+              action: r.pendingAction?.action,
+              output: r.output,
+              reason: r.closeReason,
+              notes: r.notes.map((x) => x.note).filter(Boolean),
+              // What a person said it should have been: the next turn should ask for that instead.
+              corrected_to: this.state.corrections.filter((c) => c.task === r.id && c.after !== undefined).map((c) => ({ by: c.by, after: c.after, note: c.note })).at(-1),
+            })),
         };
       }),
     };
@@ -1181,16 +1191,19 @@ export class Engine implements RuntimeContext {
     const goal = task.goal ? this.ws.goals[task.goal]?.def : undefined;
     const skill = step && 'skill' in step && step.skill ? this.ws.skills[step.skill] : undefined;
     const adhoc = adhocOf(task);
+    // Goal-led work (a plan, a turn, a task a turn handed out) gets the goal's skills.
+    const goalSkills = !step && goal?.skills.length ? goal.skills.map((id) => this.ws.skills[id]).filter(Boolean).map((sk) => `## Skill: ${sk.name}\n${sk.body.trim()}`).join('\n\n') : '';
+    const base =
+      task.kind === 'plan' && task.step !== 'write-play'
+        ? planInstructions(this.ws, goal)
+        : adhoc?.instructions ?? [skill?.body.trim(), step && 'instructions' in step ? step.instructions : undefined].filter(Boolean).join('\n\n');
     return {
       workspace: this.workspace,
       task: task.id,
       attempt,
       kind: task.kind,
       title: task.title,
-      instructions:
-        task.kind === 'plan' && task.step !== 'write-play'
-          ? planInstructions(this.ws, goal)
-          : adhoc?.instructions ?? [skill?.body.trim(), step && 'instructions' in step ? step.instructions : undefined].filter(Boolean).join('\n\n'),
+      instructions: goalSkills ? `${base}\n\n${goalSkills}` : base,
       input,
       item,
       output: step?.kind === 'agent_task' ? { type: step.output.type, fields: step.output.fields } : adhoc?.output,

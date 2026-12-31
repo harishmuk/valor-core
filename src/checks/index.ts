@@ -1,3 +1,4 @@
+import { evaluate } from './expr.js';
 import { CheckResult } from '../ledger/types.js';
 import { CheckSpec } from '../defs/schemas.js';
 import { Sources } from '../adapters/sources.js';
@@ -44,8 +45,12 @@ function flat(t: unknown): string {
 /** Is a value written in a piece of text? Numbers as whole numbers ("7" matches "7 mm" or "7.0", not "17"); words with - and _ read as spaces. */
 export function valueInText(value: unknown, text: string): boolean {
   if (typeof value === 'number' || (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim()))) {
-    const n = String(Number(value)).replace('.', '\\.');
-    return new RegExp(`(?<![\\d.])${n}(?:\\.0+)?(?!\\d|\\.\\d)`).test(text);
+    // Written plainly or with thousands separators: 1249.5, 1,249.50.
+    const plain = String(Number(value));
+    const [whole, frac] = plain.split('.');
+    const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (frac ? `.${frac}` : '');
+    const tail = frac ? '0*' : '(?:\\.0+)?'; // 1249.5 also as 1249.50; 1249 also as 1249.00
+    return [plain, grouped].some((n) => new RegExp(`(?<![\\d.,])${n.replace(/[.,]/g, (c) => `\\${c}`)}${tail}(?!\\d|[.,]\\d)`).test(text));
   }
   const words = (x: string) => x.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
   return words(text).includes(words(String(value)));
@@ -164,7 +169,10 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
   },
   quote_in_source: {
     // Each item carries a quote; the quote must appear word for word in the source text and contain each named value.
-    params: ['path', 'quote', 'values', 'source', 'query', 'params', 'text', 'count_field'],
+    // With `by` (a field on each item) and `sources` (one {source, query, params} per value of that
+    // field, params templated from the item), each item is checked against its own document:
+    // a web page by its address, an email by its id.
+    params: ['path', 'quote', 'values', 'source', 'query', 'params', 'text', 'count_field', 'by', 'sources'],
     needs: 'source',
     run: async (s, work, ctx) => {
       const list = asList(getPath(work, s.path as string));
@@ -174,11 +182,26 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
         if (n !== list.length) return bad('quote_in_source', `${s.count_field} says ${n}, but ${list.length} item(s) were quoted`);
       }
       if (!list.length) return ok('quote_in_source', 'nothing to quote');
-      const rows = await ctx.sources.query(s.source as string, s.query as string, (s.params as Record<string, unknown>) ?? {});
-      if (!rows.length) return bad('quote_in_source', `the source document was not found in ${s.source}`);
-      const text = flat(getPath(rows[0], (s.text as string) ?? 'text'));
+      const shared = s.by ? null : await ctx.sources.query(s.source as string, s.query as string, (s.params as Record<string, unknown>) ?? {});
+      if (shared && !shared.length) return bad('quote_in_source', `the source document was not found in ${s.source}`);
       const quoteField = (s.quote as string) ?? 'quote';
       for (const [i, el] of list.entries()) {
+        let text: string;
+        if (shared) text = flat(getPath(shared[0], (s.text as string) ?? 'text'));
+        else {
+          const kind = String(getPath(el, s.by as string) ?? '');
+          const spec = ((s.sources as Record<string, { source: string; query: string; params?: Record<string, unknown>; text?: string }>) ?? {})[kind];
+          if (!spec) return bad('quote_in_source', `item ${i + 1}: ${s.by} is "${kind}", which is not one of ${Object.keys((s.sources as object) ?? {}).join(', ')}`);
+          const params = Object.fromEntries(Object.entries(spec.params ?? {}).map(([k, v]) => [k, typeof v === 'string' ? v.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, p) => String(getPath(el, p) ?? '')) : v]));
+          let rows: Record<string, unknown>[];
+          try {
+            rows = await ctx.sources.query(spec.source, spec.query, params);
+          } catch (e) {
+            return bad('quote_in_source', `item ${i + 1}: could not read its source (${(e as Error).message})`);
+          }
+          if (!rows.length) return bad('quote_in_source', `item ${i + 1}: its source was not found in ${spec.source}`);
+          text = flat(getPath(rows[0], spec.text ?? 'text'));
+        }
         const quote = getPath(el, quoteField);
         if (!quote || !String(quote).trim()) return bad('quote_in_source', `item ${i + 1}: no quote`);
         if (!text.includes(flat(quote))) return bad('quote_in_source', `item ${i + 1}: "${String(quote).slice(0, 80)}" is not in the source`);
@@ -189,6 +212,44 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
         }
       }
       return ok('quote_in_source', `${list.length} quote(s) found word for word, each containing its values`);
+    },
+  },
+  computes: {
+    // Recompute a number in code: on each element of `path` (or the work itself), `field` must equal `expr`.
+    params: ['path', 'expr', 'field', 'tolerance'],
+    run: (s, work) => {
+      const els = s.path ? asList(getPath(work, s.path as string)) : [work];
+      if (!els) return bad('computes', `${s.path} is not a list`);
+      const tol = s.tolerance === undefined ? 0.01 : Number(s.tolerance);
+      for (const [i, el] of els.entries()) {
+        const where = s.path ? `${s.path} row ${i + 1}: ` : '';
+        let want: number;
+        try {
+          want = evaluate(String(s.expr), (p) => getPath(el, p));
+        } catch (e) {
+          return bad('computes', `${where}${(e as Error).message}`);
+        }
+        const got = Number(String(getPath(el, s.field as string) ?? '').replace(/[$,\s]/g, ''));
+        if (!Number.isFinite(got) || Math.abs(got - want) > tol) return bad('computes', `${where}${s.field} is ${getPath(el, s.field as string)}, but ${s.expr} = ${Math.round(want * 100) / 100}`);
+      }
+      return ok('computes', `${s.field} = ${s.expr}${s.path ? ` on ${els.length} row(s)` : ''}`);
+    },
+  },
+  range: {
+    // A number (or an expression over the work) within bounds: min, max (inclusive).
+    params: ['path', 'expr', 'min', 'max'],
+    run: (s, work) => {
+      let v: number;
+      try {
+        v = s.expr ? evaluate(String(s.expr), (p) => getPath(work, p)) : Number(String(getPath(work, s.path as string) ?? '').replace(/[$,\s%]/g, ''));
+      } catch (e) {
+        return bad('range', (e as Error).message);
+      }
+      const what = (s.expr as string) ?? (s.path as string);
+      if (!Number.isFinite(v)) return bad('range', `${what} is not a number`);
+      if (s.min !== undefined && v < Number(s.min)) return bad('range', `${what} is ${Math.round(v * 10000) / 10000}, below ${s.min}`);
+      if (s.max !== undefined && v > Number(s.max)) return bad('range', `${what} is ${Math.round(v * 10000) / 10000}, above ${s.max}`);
+      return ok('range', `${what} is ${Math.round(v * 10000) / 10000}`);
     },
   },
   rubric: {

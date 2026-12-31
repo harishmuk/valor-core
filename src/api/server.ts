@@ -1,6 +1,8 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { catalog, Engine } from '../runtime/engine.js';
+import { RefusedError } from '../ledger/gatekeeper.js';
+import { inbox, type TaskView } from '../ledger/views.js';
 import { ConflictError } from '../ledger/gatekeeper.js';
 import { getDocument, putDocument, type DocumentRef } from '../ledger/documents.js';
 import { newId } from '../util/ids.js';
@@ -26,6 +28,13 @@ export interface ApiOptions {
  *   GET  /v1/runs/<id>           status, what each step or turn produced, open tasks
  *   GET  /v1/documents/<id>      a file that came in with a request
  *   GET  /v1/catalog             what the workspace's agents and services can do
+ *   GET  /v1/reviews             everything waiting on a person: actions and plans to approve,
+ *                                escalations, person tasks; with the request and the work behind each
+ *   POST /v1/tasks/<id>/decision { by, decision: approve | reject, note? }
+ *   POST /v1/tasks/<id>/correction { by, after, note?, verdict? }  what it should have been
+ *
+ * Decisions and corrections are written as the person named in `by`; the
+ * gatekeeper checks that person's role, as for any other writer.
  *   GET  /v1/health              liveness, ledger position, work due
  *
  * `key` makes a request idempotent: the same key starts at most one run, and
@@ -115,6 +124,37 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
 
       if (req.method === 'GET' && path === '/v1/catalog') return send(res, 200, { capabilities: catalog(engine.ws) });
 
+      if (req.method === 'GET' && path === '/v1/reviews') {
+        await engine.refresh();
+        return send(res, 200, { reviews: inbox(engine.state).map((t) => review(engine, t)) });
+      }
+
+      const decide = /^\/v1\/tasks\/([\w-]+)\/(decision|correction)$/.exec(path);
+      if (req.method === 'POST' && decide) {
+        const b = (await readBody(req)) as { by?: unknown; decision?: unknown; note?: unknown; after?: unknown; verdict?: unknown };
+        await engine.refresh();
+        const task = engine.state.tasks[decide[1]];
+        if (!task) return send(res, 404, { error: 'no such task' });
+        const by = String(b.by ?? '');
+        if (!engine.ws.access.people.some((p) => p.id === by)) return send(res, 400, { error: `by must be a person in access.yaml, not "${by}"` });
+        try {
+          if (decide[2] === 'decision') {
+            if (b.decision !== 'approve' && b.decision !== 'reject') return send(res, 400, { error: 'decision is approve or reject' });
+            await engine.approve(by, task.id, b.decision, b.note ? String(b.note) : undefined);
+          } else {
+            if (b.after === undefined) return send(res, 400, { error: 'after is required: what it should have been' });
+            const before = task.pendingAction?.action.params ?? task.output;
+            const verdict = ['approve', 'rework', 'reject', 'note'].includes(String(b.verdict)) ? (b.verdict as 'rework') : 'rework';
+            await engine.correct(by, { task: task.id, verdict, before, after: b.after, note: b.note ? String(b.note) : undefined });
+          }
+        } catch (e) {
+          if (e instanceof RefusedError) return send(res, 403, { error: `refused: ${e.reason}` });
+          throw e;
+        }
+        await engine.refresh();
+        return send(res, 200, { task: task.id, status: engine.state.tasks[task.id].status });
+      }
+
       const doc = /^\/v1\/documents\/([\w-]+)$/.exec(path);
       if (req.method === 'GET' && doc) {
         const d = await getDocument(engine.ledger.pool, engine.workspace, doc[1]);
@@ -131,4 +171,31 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
     });
   });
   return new Promise((resolve) => server.listen(opts.port, opts.host ?? '127.0.0.1', () => resolve(server)));
+}
+
+/** One item waiting on a person, with what they need to decide: the request, the work behind it, and its history. */
+function review(engine: Engine, t: TaskView) {
+  const s = engine.state;
+  const run = t.playrun ? s.playruns[t.playrun] : undefined;
+  // In goal-led work, the turn that asked for this action carries the agent's result and its evidence.
+  const turnStep = /^(turn-\d+)\.\d+$/.exec(t.step)?.[1];
+  const turn = turnStep && run ? Object.values(s.tasks).find((x) => x.playrun === run.id && x.step === turnStep) : undefined;
+  const turnOut = turn?.output as { note?: string; result?: unknown } | undefined;
+  const corrections = s.corrections.filter((c) => c.task === t.id).map((c) => ({ by: c.by, at: c.at, verdict: c.verdict, after: c.after, note: c.note }));
+  return {
+    task: t.id,
+    kind: t.kind,
+    status: t.status,
+    title: t.title,
+    goal: t.goal,
+    run: run?.id,
+    request: run?.input,
+    due: (run?.input as { due_by?: string } | undefined)?.due_by ?? null,
+    action: t.pendingAction?.action,
+    guard: t.pendingAction?.note,
+    work: turnOut ? { note: turnOut.note, result: turnOut.result } : t.kind === 'plan' ? t.pendingAction?.action.params : t.output,
+    notes: t.notes.slice(-5),
+    corrections,
+    cost_usd: run ? engine.runCost(run.id) : 0,
+  };
 }

@@ -198,6 +198,8 @@ export const Goal = z.object({
    * new tries wait until the next day.
    */
   budget: z.object({ per_run_usd: z.number().positive().optional(), per_day_usd: z.number().positive().optional() }).optional(),
+  /** Skills every agent working on this goal without a play gets: the plan, every turn, every task it hands out. */
+  skills: z.array(z.string()).default([]),
 });
 export type Goal = z.infer<typeof Goal>;
 
@@ -243,7 +245,7 @@ export type Agent = z.infer<typeof Agent>;
 
 export const Source = z.object({
   id: z.string(),
-  connector: z.enum(['file', 'mailpit', 'http', 'fhir', 'imap']),
+  connector: z.enum(['file', 'mailpit', 'http', 'fhir', 'imap', 'web']),
   config: Json.default({}),
   queries: z.record(z.string(), Json).default({}),
 });

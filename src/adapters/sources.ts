@@ -201,7 +201,10 @@ export class SourceRegistry implements Sources {
     const s = d.def;
     const q = s.queries[query];
     if (!q) throw new Error(`Source ${source} has no query ${query}`);
-    const spec = render(q, params) as Record<string, unknown>;
+    // A filter whose parameter wasn't given is no filter: { from: "{{from}}" } with no from reads as from: "".
+    const spec = Object.fromEntries(
+      Object.entries(render(q, params) as Record<string, unknown>).map(([k, v]) => [k, typeof v === 'string' && /^\{\{[^}]+\}\}$/.test(v) ? '' : v]),
+    ) as Record<string, unknown>;
     switch (s.connector) {
       case 'file': {
         const rows = this.rowsFromFile(s, resolve(d.path, '..', '..'));

@@ -15,7 +15,7 @@ export function claudeJudge(model = 'claude-sonnet-5-5'): Judge | undefined {
     async rubric(criteria, work) {
       const r = await client.messages.create({
         model,
-        max_tokens: 400,
+        max_tokens: 1500,
         output_config: {
           format: {
             type: 'json_schema',

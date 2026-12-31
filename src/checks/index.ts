@@ -257,7 +257,8 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
     needs: 'model',
     run: async (s, work, ctx) => {
       if (!ctx.judge) return bad('rubric', 'no model configured for judgment checks');
-      const r = await ctx.judge.rubric(String(s.criteria), work);
+      // The judge sees what was asked for as well as the work, so "covers the request" can be judged.
+      const r = await ctx.judge.rubric(String(s.criteria), ctx.input && Object.keys(ctx.input).length ? { request: ctx.input, work } : work);
       return { name: 'rubric', pass: r.pass, detail: r.reason };
     },
   },

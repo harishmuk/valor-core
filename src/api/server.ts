@@ -193,7 +193,14 @@ function review(engine: Engine, t: TaskView) {
     due: (run?.input as { due_by?: string } | undefined)?.due_by ?? null,
     action: t.pendingAction?.action,
     guard: t.pendingAction?.note,
-    work: turnOut ? { note: turnOut.note, result: turnOut.result } : t.kind === 'plan' ? t.pendingAction?.action.params : t.output,
+    // A run review shows the run's finished result; a plan, the plan; anything else, what the task produced.
+    work: turnOut
+      ? { note: turnOut.note, result: turnOut.result }
+      : t.step === 'review'
+        ? { result: (t.input as { item?: unknown } | undefined)?.item }
+        : t.kind === 'plan'
+          ? t.pendingAction?.action.params
+          : t.output,
     notes: t.notes.slice(-5),
     corrections,
     cost_usd: run ? engine.runCost(run.id) : 0,

@@ -72,10 +72,11 @@ export function buildMcpServer(engine: Engine, actor: string): McpServer {
         output: z.record(z.string(), z.unknown()).optional(),
         notes: z.string().optional(),
         pointer: z.object({ system: z.string(), id: z.string(), url: z.string().optional() }).optional(),
+        cost: z.object({ usd: z.number().nonnegative(), tokens: z.number().int().nonnegative().optional() }).optional(),
       },
     },
-    async ({ attempt, output, notes, pointer }) => guarded(async () => {
-      await client.submit(await find(attempt), { output, notes, pointer });
+    async ({ attempt, output, notes, pointer, cost }) => guarded(async () => {
+      await client.submit(await find(attempt), { output, notes, pointer, cost });
       return 'submitted: VALOR will check it';
     }),
   );

@@ -86,6 +86,8 @@ export const bodySchemas = {
     action: ActionSchema.optional(),
     pointer: z.object({ system: z.string(), id: z.string(), url: z.string().optional() }).optional(),
     notes: z.string().optional(),
+    /** What the work cost the actor, as it reports it (model tokens, paid services). */
+    cost: z.object({ usd: z.number().nonnegative(), tokens: z.number().int().nonnegative().optional() }).optional(),
   }),
   'attempt.ended': z.object({
     task: z.string(),

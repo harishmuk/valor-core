@@ -1,6 +1,6 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { Engine } from '../runtime/engine.js';
+import { catalog, Engine } from '../runtime/engine.js';
 import { ConflictError } from '../ledger/gatekeeper.js';
 import { getDocument, putDocument, type DocumentRef } from '../ledger/documents.js';
 import { newId } from '../util/ids.js';
@@ -25,6 +25,7 @@ export interface ApiOptions {
  *   POST /v1/requests            { goal, input?, documents?: [{ name, type?, content_base64 }], key? }
  *   GET  /v1/runs/<id>           status, what each step or turn produced, open tasks
  *   GET  /v1/documents/<id>      a file that came in with a request
+ *   GET  /v1/catalog             what the workspace's agents and services can do
  *   GET  /v1/health              liveness, ledger position, work due
  *
  * `key` makes a request idempotent: the same key starts at most one run, and
@@ -107,9 +108,12 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
           status: r.status,
           steps: Object.fromEntries(Object.entries(r.steps).map(([k, v]) => [k, { status: v.status, output: v.output }])),
           outcomes: r.outcomes,
+          cost_usd: engine.runCost(r.id),
           tasks: tasks.map((t) => ({ id: t.id, step: t.step, kind: t.kind, title: t.title, status: t.status, output: t.output })),
         });
       }
+
+      if (req.method === 'GET' && path === '/v1/catalog') return send(res, 200, { capabilities: catalog(engine.ws) });
 
       const doc = /^\/v1\/documents\/([\w-]+)$/.exec(path);
       if (req.method === 'GET' && doc) {

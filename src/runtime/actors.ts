@@ -43,14 +43,14 @@ export class ActorClient {
     await this.ledger.append({ workspace: b.workspace, type: 'task.progress', subject: b.task, writer: this.actor, test: b.test, body: { task: b.task, attempt: b.attempt, kind, note } });
   }
 
-  async submit(b: Brief, result: { output?: unknown; phase?: 'result' | 'proposal' | 'done'; notes?: string; pointer?: { system: string; id: string; url?: string } }): Promise<void> {
+  async submit(b: Brief, result: { output?: unknown; phase?: 'result' | 'proposal' | 'done'; notes?: string; pointer?: { system: string; id: string; url?: string }; cost?: { usd: number; tokens?: number } }): Promise<void> {
     await this.ledger.append({
       workspace: b.workspace,
       type: 'attempt.submitted',
       subject: b.task,
       writer: this.actor,
       test: b.test,
-      body: { task: b.task, attempt: b.attempt, phase: result.phase ?? (b.goAhead ? 'done' : 'result'), output: result.output, notes: result.notes, pointer: result.pointer },
+      body: { task: b.task, attempt: b.attempt, phase: result.phase ?? (b.goAhead ? 'done' : 'result'), output: result.output, notes: result.notes, pointer: result.pointer, cost: result.cost },
     });
   }
 

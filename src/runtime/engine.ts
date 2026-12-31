@@ -73,7 +73,7 @@ export interface TurnOutput {
 export type TurnRequest =
   | { type: 'action'; title?: string; action: Action; verify: CheckSpec }
   | { type: 'task'; for: 'person'; role: string; title: string; instructions?: string }
-  | { type: 'task'; for: 'agent'; title: string; instructions?: string; done_checks?: CheckSpec[] };
+  | { type: 'task'; for: 'agent'; title: string; instructions?: string; done_checks?: CheckSpec[]; capability?: string };
 
 /**
  * A task made at run time rather than from a play's step (a turn, something an
@@ -105,6 +105,24 @@ function planInstructions(ws: Workspace, goal: Goal | undefined): string {
     .join('\n\n');
 }
 
+/** What the workspace's agents and services can do, by capability name, for goal-led work to hand pieces to. */
+export function catalog(ws: Workspace): { capability: string; description: string; actors: string[] }[] {
+  const by = new Map<string, { capability: string; description: string; actors: string[] }>();
+  for (const a of Object.values(ws.agents).map((x) => x.def)) {
+    for (const c of a.can) {
+      const e = by.get(c.name) ?? { capability: c.name, description: c.description, actors: [] };
+      e.actors.push(`${a.kind}:${a.id}`);
+      by.set(c.name, e);
+    }
+  }
+  return [...by.values()].sort((a, b) => a.capability.localeCompare(b.capability));
+}
+
+function catalogLine(ws: Workspace): string {
+  const c = catalog(ws);
+  return c.length ? `Capabilities you can hand work to (name it as capability on an agent task): ${c.map((x) => `${x.capability} (${x.description})`).join('; ')}.` : '';
+}
+
 function turnInstructions(ws: Workspace, goal: Goal, plan: GoalPlan | undefined, failed: string[]): string {
   const roles = Object.keys(ws.access.roles);
   return [
@@ -112,7 +130,8 @@ function turnInstructions(ws: Workspace, goal: Goal, plan: GoalPlan | undefined,
     'Hand in {note, result?, requests?, next_turn_after?}:',
     '- note: what you did this turn, and what comes next.',
     "- result: your work toward the goal, in the shape the done checks read. VALOR checks it against the real systems after each turn; your word alone never closes the goal.",
-    `- requests: what you need from others. Each is one of: {type: "action", action: {kind, params}, verify: <a check>} for an outside action you will take yourself once a person approves exactly it (only kinds in the plan: ${(plan?.actions ?? []).join(', ') || 'none'}; never act before the go-ahead; VALOR then runs verify against the real system); {type: "task", for: "person", role, title, instructions} for a person (roles: ${roles.join(', ')}); {type: "task", for: "agent", title, instructions, done_checks?} for another agent.`,
+    `- requests: what you need from others. Each is one of: {type: "action", action: {kind, params}, verify: <a check>} for an outside action you will take yourself once a person approves exactly it (only kinds in the plan: ${(plan?.actions ?? []).join(', ') || 'none'}; never act before the go-ahead; VALOR then runs verify against the real system); {type: "task", for: "person", role, title, instructions} for a person (roles: ${roles.join(', ')}); {type: "task", for: "agent", title, instructions, done_checks?, capability?} for another agent.`,
+    catalogLine(ws),
     '- next_turn_after: when you are waiting on the outside world, how long to wait before your next turn (for example "2d"). Otherwise your next turn starts once what you asked for is done.',
     `Checks you may name: ${Object.keys(CHECKS).join(', ')}.`,
     failed.length ? `The goal is not met yet: ${failed.join('; ')}` : '',
@@ -646,11 +665,11 @@ export class Engine implements RuntimeContext {
   // ---- goal-led work (a goal with no play) -------------------------------------
 
   /** Start work on a goal with no play, following an approved plan: an agent works in turns, VALOR checks the goal after each. */
-  async startGoalRun(goalId: string, planTask: string, by: string, input: Record<string, unknown> = {}, trigger?: { listener: string; key: string }): Promise<string> {
+  async startGoalRun(goalId: string, planTask: string, by: string, input: Record<string, unknown> = {}, trigger?: { listener: string; key: string }, test = false): Promise<string> {
     const goal = this.ws.goals[goalId]?.def;
     if (!goal) throw new Error(`No goal ${goalId}`);
     const playrun = newId('run');
-    await this.append({ type: 'playrun.started', subject: playrun, writer: 'runtime:loop', body: { playrun, goal: goalId, play: null, playVersion: null, input: { ...goal.input, ...input }, startedBy: by, plan: planTask, trigger } });
+    await this.append({ type: 'playrun.started', subject: playrun, writer: test ? 'runtime:evals' : 'runtime:loop', test, body: { playrun, goal: goalId, play: null, playVersion: null, input: { ...goal.input, ...input }, startedBy: by, plan: planTask, trigger } });
     return playrun;
   }
 
@@ -724,6 +743,8 @@ export class Engine implements RuntimeContext {
     if (last.status !== 'done') return void (await fail(`turn ${turns.length} did not finish: ${last.closeReason ?? last.status}`));
     const n = turns.length;
     const out = (last.output ?? {}) as TurnOutput;
+    // An eval of goal-led work scores the first turn's work and stops there.
+    if (run.test && run.input.__eval) return void (await this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', test: true, body: { playrun: run.id, status: 'done' } }));
 
     // What the agent asked for becomes tasks: an action waits on its guards; work goes to a person or another agent.
     const asked = Object.values(this.state.tasks).filter((t) => t.playrun === run.id && t.step.startsWith(`turn-${n}.`));
@@ -741,7 +762,7 @@ export class Engine implements RuntimeContext {
         } else if (r.for === 'person') {
           await this.newTask(run, { step, kind: 'inbox', title: r.title, adhoc: { instructions: r.instructions, route: r.role }, extra: { role: r.role } });
         } else {
-          await this.newTask(run, { step, kind: 'agent_task', title: r.title, adhoc: { instructions: r.instructions, doneWhen: r.done_checks ?? [], output: { type: 'json' }, route: 'pursue', by } });
+          await this.newTask(run, { step, kind: 'agent_task', title: r.title, adhoc: { instructions: r.instructions, doneWhen: r.done_checks ?? [], output: { type: 'json' }, route: r.capability && catalog(this.ws).some((c) => c.capability === r.capability) ? r.capability : 'pursue', by } });
         }
       }
       return;
@@ -982,7 +1003,7 @@ export class Engine implements RuntimeContext {
     const stepId = task.kind === 'plan' ? 'plan' : (adhocOf(task)?.route ?? task.step);
     return Object.values(this.ws.agents)
       .map((a) => a.def)
-      .filter((a) => (a.handles.includes(stepId) || a.handles.includes('*')) && (want === 'any' || a.kind === want))
+      .filter((a) => (a.handles.includes(stepId) || a.handles.includes('*') || a.can.some((c) => c.name === stepId)) && (want === 'any' || a.kind === want))
       .filter((a) => !by || `${a.kind}:${a.id}` !== by) // work an agent asked for goes to another agent
       .sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id))
       .map((a) => `${a.kind}:${a.id}`)
@@ -1081,10 +1102,43 @@ export class Engine implements RuntimeContext {
     }
     const busy = Object.values(this.state.attempts).filter((a) => a.actor === next && a.status === 'running').length;
     if (busy >= (this.agentDef(next)?.limits.concurrent ?? 5)) return;
+    const over = this.overBudget(task);
+    if (over) {
+      if (over.hold === 'person' && task.status !== 'escalated') await this.append({ type: 'task.progress', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, kind: 'escalated', note: over.note } });
+      return;
+    }
     const handoff = ended.length ? ended.map((a) => `${a.actor}: ${a.status}${a.endReason ? ` (${a.endReason})` : ''}`).join('\n') : undefined;
     const attempt = newId('att');
     await this.append({ type: 'attempt.started', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, attempt, actor: next, handoff } });
     BASIS.exit(() => this.invoke(task, attempt, next, handoff));
+  }
+
+  /** What a run has cost so far, from the costs its actors reported (USD). */
+  runCost(run: string): number {
+    const tasks = new Set(Object.values(this.state.tasks).filter((t) => t.playrun === run).map((t) => t.id));
+    return Object.values(this.state.attempts).filter((a) => tasks.has(a.task)).reduce((s, a) => s + (a.costUsd ?? 0), 0);
+  }
+
+  /** What a goal's runs have cost on a UTC day (default today). */
+  goalCostOn(goal: string, day = new Date(this.now()).toISOString().slice(0, 10)): number {
+    const tasks = new Set(Object.values(this.state.tasks).filter((t) => t.goal === goal && !t.test).map((t) => t.id));
+    return Object.values(this.state.attempts).filter((a) => tasks.has(a.task) && a.startedAt.slice(0, 10) === day).reduce((s, a) => s + (a.costUsd ?? 0), 0);
+  }
+
+  /** Whether a new try for this task would go over its goal's budget, and who it waits for. */
+  private overBudget(task: TaskView): { hold: 'person' | 'day'; note: string } | null {
+    if (task.test) return null;
+    const budget = this.ws.goals[task.goal ?? '']?.def.budget;
+    if (!budget) return null;
+    if (budget.per_run_usd && task.playrun) {
+      const spent = this.runCost(task.playrun);
+      if (spent >= budget.per_run_usd) return { hold: 'person', note: `Budget reached for this run: $${spent.toFixed(2)} of $${budget.per_run_usd.toFixed(2)}. Raise it or drop the work.` };
+    }
+    if (budget.per_day_usd) {
+      const spent = this.goalCostOn(task.goal!);
+      if (spent >= budget.per_day_usd) return { hold: 'day', note: `Daily budget for ${task.goal} reached: $${spent.toFixed(2)} of $${budget.per_day_usd.toFixed(2)}.` };
+    }
+    return null;
   }
 
   /** A plan is checked like any other work: an approach in words, and the outside actions it expects (with the guards on each). */

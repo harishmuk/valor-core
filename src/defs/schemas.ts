@@ -192,6 +192,12 @@ export const Goal = z.object({
   propose_play_after: z.number().int().positive().default(3),
   /** Goal-led work (no play): how many turns an agent gets before the owner is asked to step in. */
   max_turns: z.number().int().positive().default(10),
+  /**
+   * Spending limits, from the costs actors report. Over per_run_usd, a run's next
+   * try waits for a person; over per_day_usd (UTC day, all runs of this goal),
+   * new tries wait until the next day.
+   */
+  budget: z.object({ per_run_usd: z.number().positive().optional(), per_day_usd: z.number().positive().optional() }).optional(),
 });
 export type Goal = z.infer<typeof Goal>;
 
@@ -219,6 +225,8 @@ export const Agent = z.object({
   kind: z.enum(['agent', 'service', 'person']).default('agent'),
   title: z.string().optional(),
   handles: z.array(z.string()), // step ids, or "*"
+  /** What it can do, in words, for goal-led work: an agent can hand a piece of work to a capability by name. */
+  can: z.array(z.object({ name: z.string().regex(/^[a-z0-9_-]+$/), description: z.string() })).default([]),
   adapter: z.discriminatedUnion('type', [
     z.object({ type: z.literal('mcp'), token: z.string().optional() }),
     z.object({ type: z.literal('http'), url: z.string() }),

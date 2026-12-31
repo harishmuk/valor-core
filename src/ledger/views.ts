@@ -19,6 +19,8 @@ export interface AttemptView {
   endReason?: string;
   endedAt?: string;
   startedSeq: number;
+  /** Reported cost of this try, summed over its submissions (USD). */
+  costUsd: number;
 }
 
 export interface TaskView {
@@ -261,6 +263,7 @@ export function apply(s: State, e: Entry): State {
         chases: 0,
         handoff: b.handoff,
         startedSeq: e.seq,
+        costUsd: 0,
       };
       s.tasks[b.task]?.attempts.push(b.attempt);
       touch(s, b.task, at);
@@ -272,6 +275,7 @@ export function apply(s: State, e: Entry): State {
       const a = s.attempts[b.attempt];
       if (a) {
         a.submissions.push(b);
+        a.costUsd = (a.costUsd ?? 0) + (b.cost?.usd ?? 0);
         a.status = 'submitted';
         a.lastActivityAt = at;
       }

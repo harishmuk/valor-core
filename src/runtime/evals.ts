@@ -23,7 +23,8 @@ export function scoreAgainst(reference: unknown, output: unknown): { score: numb
   const ref = (reference ?? {}) as { path?: string; key?: string; equals?: unknown[]; subset_of?: unknown[]; fields?: Record<string, unknown> };
   if (ref.fields) {
     const keys = Object.keys(ref.fields);
-    const ok = keys.filter((k) => String(getPath(output, k)).toLowerCase() === String(ref.fields![k]).toLowerCase());
+    const norm = (v: unknown) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v)).toLowerCase().trim();
+    const ok = keys.filter((k) => norm(getPath(output, k)) === norm(ref.fields![k]));
     return { score: keys.length ? ok.length / keys.length : 1, detail: `${ok.length}/${keys.length} fields match` };
   }
   const list = getPath(output, ref.path);
@@ -48,7 +49,11 @@ let evalSeq = 0;
 export async function runEvals(engine: Engine, play: Play, opts: { label?: string; actor?: string } = {}): Promise<EvalResult[]> {
   const label = opts.label ?? `v${play.version}`;
   const results: EvalResult[] = [];
-  for (const c of engine.ws.evalCases[play.id] ?? []) {
+  // Cases from files, plus cases from people's reviews of this play's live work.
+  const fromReviews = reviewCases(engine)
+    .filter((r) => r.play === play.id && r.step)
+    .map((r) => ({ def: { id: r.id, step: r.step!, input: r.input, item: r.item }, reference: r.reference }));
+  for (const c of [...(engine.ws.evalCases[play.id] ?? []), ...fromReviews]) {
     const step = play.steps.find((s) => s.id === c.def.step);
     if (!step || step.kind !== 'agent_task') continue;
     const evalPlay: Play = {
@@ -81,6 +86,97 @@ export async function runEvals(engine: Engine, play: Play, opts: { label?: strin
     } else detail = 'no actor took the case';
     await engine.append({ type: 'eval.scored', subject: `${play.id}:${c.def.id}`, writer: 'runtime:evals', test: true, body: { play: play.id, version: label, case: c.def.id, actor, score, detail } });
     results.push({ case: c.def.id, actor, score, passed: !!passedAttempt, detail });
+    engine.actorOverride.delete(run);
+  }
+  return results;
+}
+
+/** A case learned from a person's review: what they approved, or what they corrected work to. */
+export interface ReviewCase {
+  id: string;
+  goal?: string;
+  play?: string;
+  /** The play step whose work it judges; absent for goal-led work, judged on its first turn. */
+  step?: string;
+  input: Record<string, unknown>;
+  item?: unknown;
+  reference: { fields: Record<string, unknown>; action?: string };
+  from: 'approval' | 'correction';
+  task: string;
+}
+
+const fieldsOf = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== undefined)) : { value: v };
+
+/**
+ * Eval cases from reviews. Every action a person approves is a case: the work that
+ * produced it should produce it again. Every correction is a case with the person's
+ * fix as the right answer. Test work is never a case. Later corrections of the same
+ * task replace earlier ones.
+ */
+export function reviewCases(engine: Engine): ReviewCase[] {
+  const s = engine.state;
+  const out = new Map<string, ReviewCase>();
+  const caseFor = (taskId: string, reference: ReviewCase['reference'], from: ReviewCase['from'], id: string) => {
+    const t = s.tasks[taskId];
+    if (!t || t.test) return;
+    const run = t.playrun ? s.playruns[t.playrun] : undefined;
+    if (!run || run.test) return;
+    if (run.play) {
+      // In a play, an approved action judges the agent step its parameters came from.
+      let step = t.step;
+      let source = t;
+      if (t.kind === 'action') {
+        const def = engine.playOf(run).steps.find((x) => x.id === t.step) as { params_from?: string } | undefined;
+        if (!def?.params_from) return;
+        step = def.params_from;
+        source = Object.values(s.tasks).find((x) => x.playrun === run.id && x.step === step && x.item === t.item) ?? t;
+      }
+      const input = (source.input as { input?: Record<string, unknown> }).input ?? run.input;
+      out.set(`${run.id}/${step}/${source.item ?? '-'}`, { id, goal: run.goal, play: run.play, step, input, item: (source.input as { item?: unknown }).item, reference, from, task: taskId });
+    } else {
+      // Goal-led: judged on what the agent asks for from the request's input.
+      const { __eval, ...input } = run.input as Record<string, unknown>;
+      void __eval;
+      out.set(`${run.id}/${t.step}`, { id, goal: run.goal, input, reference, from, task: taskId });
+    }
+  };
+  for (const a of s.approvals) {
+    const t = a.task ? s.tasks[a.task] : undefined;
+    if (!a.task || a.decision !== 'approve' || a.target !== 'action' || !t?.pendingAction || t.kind !== 'action') continue;
+    caseFor(a.task, { fields: fieldsOf(t.pendingAction.action.params), action: t.pendingAction.action.kind }, 'approval', `review-${a.seq}`);
+  }
+  for (const c of s.corrections) {
+    if (!c.task || c.after === undefined) continue;
+    const t = s.tasks[c.task];
+    caseFor(c.task, { fields: fieldsOf(c.after), action: t?.pendingAction?.action.kind }, 'correction', `review-${c.seq}`);
+  }
+  return [...out.values()];
+}
+
+/**
+ * Score goal-led work against the cases from its reviews: for each, a test run on the
+ * case's input with the goal's approved plan, judged on the first turn: the action it
+ * asks for must match what the person approved or corrected it to. Writes eval.scored.
+ */
+export async function runGoalEvals(engine: Engine, goalId: string, opts: { label?: string; actor?: string } = {}): Promise<EvalResult[]> {
+  const plan = Object.values(engine.state.tasks).filter((t) => t.kind === 'plan' && t.step === 'plan' && t.goal === goalId && t.status === 'done').at(-1);
+  if (!plan) throw new Error(`${goalId} has no approved plan to evaluate against`);
+  const results: EvalResult[] = [];
+  for (const c of reviewCases(engine).filter((r) => r.goal === goalId && !r.step)) {
+    const run = await engine.startGoalRun(goalId, plan.id, 'runtime:evals', { ...c.input, __eval: c.id }, undefined, true);
+    if (opts.actor) engine.actorOverride.set(run, opts.actor);
+    await engine.runUntilIdle();
+    const turn = Object.values(engine.state.tasks).find((t) => t.playrun === run && t.step === 'turn-1');
+    const requests = ((turn?.output as { requests?: { type: string; action?: { kind: string; params: unknown } }[] } | undefined)?.requests ?? []).filter((r) => r.type === 'action' && r.action && (!c.reference.action || r.action.kind === c.reference.action));
+    const actor = turn?.attempts.map((id) => engine.state.attempts[id]).find((a) => a.status === 'passed')?.actor ?? opts.actor ?? '';
+    let best = { score: 0, detail: turn?.status === 'done' ? `asked for no ${c.reference.action ?? 'action'}` : 'the first turn did not pass' };
+    for (const r of requests) {
+      const s = scoreAgainst({ fields: c.reference.fields }, r.action!.params);
+      if (s.score > best.score) best = s;
+    }
+    await engine.append({ type: 'eval.scored', subject: `goal:${goalId}:${c.id}`, writer: 'runtime:evals', test: true, body: { play: `goal:${goalId}`, version: opts.label ?? 'current', case: c.id, actor, score: best.score, detail: `${c.from}: ${best.detail}` } });
+    results.push({ case: c.id, actor, score: best.score, passed: best.score === 1, detail: best.detail });
     engine.actorOverride.delete(run);
   }
   return results;

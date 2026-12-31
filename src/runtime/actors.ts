@@ -24,6 +24,11 @@ export interface Brief {
   material?: Record<string, unknown>;
   goAhead?: { action: Action; hash: string }; // present only after a person approved this exact action
   handoff?: string; // what earlier attempts tried, and why they did not pass
+  /**
+   * The same for every try of the same approved action (and for every delivery of
+   * the same attempt): an actor or service that sees it again must not act twice.
+   */
+  idempotencyKey: string;
   test: boolean;
 }
 
@@ -66,11 +71,8 @@ export type LocalAgent = (brief: Brief, client: ActorClient) => Promise<void>;
 
 /** Calls an HTTP service with the brief; the service answers with its result, and a pointer when it wrote to another system. */
 export async function invokeHttpService(url: string, brief: Brief, client: ActorClient): Promise<void> {
-  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ brief }) });
-  if (!r.ok) {
-    await client.note(brief, `service answered HTTP ${r.status}`);
-    return;
-  }
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': brief.idempotencyKey }, body: JSON.stringify({ brief }) });
+  if (!r.ok) throw new Error(`service answered HTTP ${r.status}`);
   const j = (await r.json()) as { output?: unknown; notes?: string; pointer?: { system: string; id: string; url?: string } };
   await client.submit(brief, { output: j.output, notes: j.notes, pointer: j.pointer });
 }

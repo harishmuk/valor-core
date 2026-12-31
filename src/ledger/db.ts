@@ -46,6 +46,21 @@ CREATE TABLE IF NOT EXISTS view_snapshots (
   PRIMARY KEY (workspace, seq)
 );
 
+-- Files that came in with requests (attachments, uploads). Content, kept as it
+-- arrived: insert-only for the runtime. Entries refer to them by id.
+CREATE TABLE IF NOT EXISTS documents (
+  workspace    text NOT NULL,
+  id           text NOT NULL,
+  name         text NOT NULL,
+  content_type text NOT NULL,
+  size         bigint NOT NULL,
+  sha256       text NOT NULL,
+  bytes        bytea NOT NULL,
+  source       text NOT NULL,
+  at           timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace, id)
+);
+
 CREATE OR REPLACE FUNCTION entries_are_append_only() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION 'entries are append-only: % is not allowed', TG_OP;
@@ -69,6 +84,7 @@ GRANT SELECT, INSERT ON entries TO ${runtimeRole};
 GRANT USAGE ON SEQUENCE entries_seq_seq TO ${runtimeRole};
 GRANT SELECT, INSERT, UPDATE, DELETE ON work_queue TO ${runtimeRole};
 GRANT SELECT, INSERT, DELETE ON view_snapshots TO ${runtimeRole};
+GRANT SELECT, INSERT ON documents TO ${runtimeRole};
 `;
 }
 

@@ -49,6 +49,10 @@ const StepBase = z.object({
 const Waits = {
   chase_after: Duration.optional(),
   give_up_after: Duration.optional(),
+  /** How many tries one actor gets after failed checks before the next actor is tried (default 2). */
+  tries_per_actor: z.number().int().min(1).max(10).optional(),
+  /** Wait before the next try after one fails or times out; doubles with each try, up to an hour (default: none). */
+  retry_backoff: Duration.optional(),
 };
 
 export const AgentTaskStep = StepBase.extend({
@@ -231,7 +235,7 @@ export type Agent = z.infer<typeof Agent>;
 
 export const Source = z.object({
   id: z.string(),
-  connector: z.enum(['file', 'mailpit', 'http', 'fhir']),
+  connector: z.enum(['file', 'mailpit', 'http', 'fhir', 'imap']),
   config: Json.default({}),
   queries: z.record(z.string(), Json).default({}),
 });

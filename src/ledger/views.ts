@@ -17,6 +17,7 @@ export interface AttemptView {
   chases: number;
   handoff?: string;
   endReason?: string;
+  endedAt?: string;
   startedSeq: number;
 }
 
@@ -283,6 +284,7 @@ export function apply(s: State, e: Entry): State {
       if (a) {
         a.status = b.status;
         a.endReason = b.reason;
+        a.endedAt = at;
         const c = card(s, a.actor);
         if (b.status === 'passed') c.passed += 1;
         if (b.status === 'failed') c.failed += 1;

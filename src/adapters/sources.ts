@@ -1,3 +1,5 @@
+import { ImapMailbox } from './imap.js';
+import type { DocumentRef } from '../ledger/documents.js';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Source } from '../defs/schemas.js';
@@ -165,6 +167,9 @@ export class FhirClient {
 export class SourceRegistry implements Sources {
   private cache = new Map<string, Record<string, unknown>[]>();
   private fhir = new Map<string, FhirClient>();
+  private mailboxes = new Map<string, ImapMailbox>();
+  /** Where files read from a source (mail attachments) are kept; the engine sets it. */
+  storeDocument?: (f: { name: string; type?: string; bytes: Buffer; source: string }) => Promise<DocumentRef>;
   constructor(
     private readonly defs: Record<string, Defined<Source>>,
     private readonly baseDir: string,
@@ -183,6 +188,11 @@ export class SourceRegistry implements Sources {
     const key = `${p}@${statSync(p).mtimeMs}`;
     if (!this.cache.has(key)) this.cache.set(key, JSON.parse(readFileSync(p, 'utf8')));
     return this.cache.get(key)!;
+  }
+
+  private async keep(f: { name: string; type?: string; bytes: Buffer; source: string }): Promise<DocumentRef> {
+    if (!this.storeDocument) throw new Error('no document store: attachments cannot be kept');
+    return this.storeDocument(f);
   }
 
   async query(source: string, query: string, params: Record<string, unknown>): Promise<Record<string, unknown>[]> {
@@ -215,6 +225,12 @@ export class SourceRegistry implements Sources {
         if (!r.ok) throw new Error(`Source ${source}: HTTP ${r.status}`);
         const j = await r.json();
         return Array.isArray(j) ? j : [j];
+      }
+      case 'imap': {
+        // A real mailbox, read-only: { mailbox, since_days, to } -> one row per message, attachments kept as documents.
+        let box = this.mailboxes.get(source);
+        if (!box) this.mailboxes.set(source, (box = new ImapMailbox(source, s.config as never, (f) => this.keep(f))));
+        return box.messages({ mailbox: String(spec.mailbox ?? 'INBOX'), sinceDays: Number(spec.since_days ?? 7), to: spec.to ? String(spec.to) : undefined });
       }
       case 'fhir': {
         // A query is { search: "Type?param={{x}}" } or { read: "Type/{{id}}" }, with optional fields to pick.

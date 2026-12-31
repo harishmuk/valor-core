@@ -19,6 +19,7 @@ import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration, stableId } from '../util/ids.js';
 import { WorkQueue } from './queue.js';
+import { putDocument } from '../ledger/documents.js';
 import { latestSnapshot, saveSnapshot } from '../ledger/snapshots.js';
 import { conditionsHold, evalFacts, findRow } from './decide.js';
 import { CHECKS } from '../checks/index.js';
@@ -175,6 +176,7 @@ export class Engine implements RuntimeContext {
     this.ws = this.load();
     this.workspace = opts.workspaceId ?? this.ws.name;
     this.sources = opts.sources ?? new SourceRegistry(this.ws.sources, this.ws.dir);
+    if (this.sources instanceof SourceRegistry) this.sources.storeDocument = (f) => putDocument(this.ledger.pool, this.workspace, f);
     this.localAgents = opts.localAgents ?? {};
     this.judge = opts.judge;
     this.verifier = new Verifier(this);
@@ -349,13 +351,8 @@ export class Engine implements RuntimeContext {
         const key = String(getPath(row, l.dedupe_key) ?? '');
         if (!key || started.has(key)) continue;
         const input = Object.fromEntries(Object.entries(l.start.input_from_item).map(([name, field]) => [name, getPath(row, field)]));
-        const play = goal.play ? this.ws.plays[goal.play]?.def : undefined;
-        if (!play) {
-          this.errors.push(`listener ${l.id}: goal ${goal.id} has no play`);
-          break;
-        }
         try {
-          await this.startPlay(play, goal.id, { ...goal.input, ...input }, 'runtime:listeners', false, { listener: l.id, key });
+          await this.startRequest(goal.id, input, 'runtime:listeners', { listener: l.id, key });
         } catch (e) {
           if (!(e instanceof ConflictError)) throw e;
           this.conflicts++; // another worker started it
@@ -649,12 +646,39 @@ export class Engine implements RuntimeContext {
   // ---- goal-led work (a goal with no play) -------------------------------------
 
   /** Start work on a goal with no play, following an approved plan: an agent works in turns, VALOR checks the goal after each. */
-  async startGoalRun(goalId: string, planTask: string, by: string): Promise<string> {
+  async startGoalRun(goalId: string, planTask: string, by: string, input: Record<string, unknown> = {}, trigger?: { listener: string; key: string }): Promise<string> {
     const goal = this.ws.goals[goalId]?.def;
     if (!goal) throw new Error(`No goal ${goalId}`);
     const playrun = newId('run');
-    await this.append({ type: 'playrun.started', subject: playrun, writer: 'runtime:loop', body: { playrun, goal: goalId, play: null, playVersion: null, input: goal.input, startedBy: by, plan: planTask } });
+    await this.append({ type: 'playrun.started', subject: playrun, writer: 'runtime:loop', body: { playrun, goal: goalId, play: null, playVersion: null, input: { ...goal.input, ...input }, startedBy: by, plan: planTask, trigger } });
     return playrun;
+  }
+
+  /**
+   * Start work on a goal for one request (from the API, a mailbox, any listener):
+   * with the goal's play, or goal-led with its approved plan. Before a plan is
+   * approved, the request's run waits on the goal's one open plan task (asked for
+   * once, however many requests arrive). `trigger` makes a request start at most once.
+   */
+  async startRequest(goalId: string, input: Record<string, unknown>, by: string, trigger?: { listener: string; key: string }): Promise<string> {
+    await this.refresh();
+    const goal = this.ws.goals[goalId]?.def;
+    if (!goal) throw new Error(`No goal ${goalId}`);
+    if (goal.template) throw new Error(`${goalId} is a template: copy it and fill the blanks`);
+    if (goal.play) {
+      const play = this.ws.plays[goal.play]?.def;
+      if (!play) throw new Error(`Goal ${goalId} names play ${goal.play}, which does not exist`);
+      return this.startPlay(play, goalId, { ...goal.input, ...input }, by, false, trigger);
+    }
+    if (!goal.done_when.length) throw new Error(`${goalId} has no play and no done_when: say what done means first`);
+    const plans = Object.values(this.state.tasks).filter((t) => t.kind === 'plan' && t.step === 'plan' && t.goal === goalId);
+    const plan = plans.filter((t) => t.status === 'done' && (t.output as { plan?: unknown } | undefined)?.plan).at(-1) ?? plans.find((t) => !CLOSED.has(t.status));
+    let planTask = plan?.id;
+    if (!planTask) {
+      planTask = stableId('task', 'plan', goalId, String(plans.length));
+      await this.append({ type: 'task.created', subject: planTask, writer: 'runtime:loop', body: { task: planTask, goal: goalId, step: 'plan', kind: 'plan', title: `Plan: ${goal.title}`, input: { input: goal.input } } });
+    }
+    return this.startGoalRun(goalId, planTask, by, input, trigger);
   }
 
   private planOf(run: PlayRunView): GoalPlan | undefined {
@@ -668,7 +692,8 @@ export class Engine implements RuntimeContext {
   }
 
   private async newTask(run: PlayRunView, body: { step: string; kind: 'agent_task' | 'action' | 'inbox'; title: string; adhoc: Adhoc; extra?: Record<string, unknown> }): Promise<TaskView> {
-    const task = newId('task');
+    // Steps in a goal run are unique per run, so the id is stable: two workers can't both create it.
+    const task = stableId('task', run.id, body.step);
     await this.append({ type: 'task.created', subject: task, writer: 'runtime:loop', test: run.test, body: { task, playrun: run.id, goal: run.goal, step: body.step, kind: body.kind, title: body.title, input: { input: run.input, ...(body.extra ?? {}), adhoc: body.adhoc } } });
     return this.state.tasks[task];
   }
@@ -687,6 +712,10 @@ export class Engine implements RuntimeContext {
     const goal = this.ws.goals[run.goal]?.def;
     const fail = (reason: string) => this.append({ type: 'playrun.ended', subject: run.id, writer: 'runtime:loop', test: run.test, body: { playrun: run.id, status: 'failed', reason } });
     if (!goal) return void (await fail(`no goal ${run.goal}`));
+    // A request that arrived before the goal's plan was approved waits for it.
+    const planTask = run.plan ? this.state.tasks[run.plan] : undefined;
+    if (planTask?.kind === 'plan' && !CLOSED.has(planTask.status)) return;
+    if (planTask?.kind === 'plan' && planTask.status !== 'done') return void (await fail(`the plan was not approved (${planTask.status})`));
     if (run.outcomes.done_when?.met) return this.finishGoalRun(run, goal);
     const turns = this.turnsOf(run);
     const last = turns.at(-1);
@@ -698,12 +727,16 @@ export class Engine implements RuntimeContext {
 
     // What the agent asked for becomes tasks: an action waits on its guards; work goes to a person or another agent.
     const asked = Object.values(this.state.tasks).filter((t) => t.playrun === run.id && t.step.startsWith(`turn-${n}.`));
-    if (!asked.length && out.requests?.length) {
+    const unheld = asked.filter((t) => t.kind === 'action' && t.status === 'open' && !t.pendingAction && !t.goAhead);
+    if (out.requests?.length && (asked.length < out.requests.length || unheld.length)) {
+      // Resumable: create what is missing and hold what was not held yet (a crash or a second worker part-way through).
       const by = last.attempts.map((id) => this.state.attempts[id]).find((a) => a.status === 'passed')?.actor;
       for (const [i, r] of out.requests.entries()) {
         const step = `turn-${n}.${i + 1}`;
+        const have = asked.find((t) => t.step === step);
+        if (have && !(r.type === 'action' && unheld.includes(have))) continue;
         if (r.type === 'action') {
-          const t = await this.newTask(run, { step, kind: 'action', title: r.title ?? `${r.action.kind} (${by ?? 'agent'})`, adhoc: { by, verify: r.verify, instructions: 'A person approved exactly this action. Do it with your own tools, then hand in {phase: "done"}, with a pointer if it created a record.' } });
+          const t = have ?? (await this.newTask(run, { step, kind: 'action', title: r.title ?? `${r.action.kind} (${by ?? 'agent'})`, adhoc: { by, verify: r.verify, instructions: 'A person approved exactly this action. Do it with your own tools, then hand in {phase: "done"}, with a pointer if it created a record.' } }));
           await this.holdAction(t, r.action);
         } else if (r.for === 'person') {
           await this.newTask(run, { step, kind: 'inbox', title: r.title, adhoc: { instructions: r.instructions, route: r.role }, extra: { role: r.role } });
@@ -899,7 +932,9 @@ export class Engine implements RuntimeContext {
       if (!decision || (decision.target !== 'action' && decision.target !== 'plan')) return;
       if (task.kind === 'plan' && decision.decision === 'approve' && decision.actionHash === task.pendingAction?.hash) {
         const plan = task.pendingAction!.action.params.plan as GoalPlan;
-        const playrun = await this.startGoalRun(task.goal ?? '', task.id, decision.by);
+        // Requests that came in while the plan waited already have runs on it; otherwise start one now.
+        const waiting = Object.values(this.state.playruns).find((r) => r.plan === task.id && r.status === 'running');
+        const playrun = waiting?.id ?? (await this.startGoalRun(task.goal ?? '', task.id, decision.by));
         await this.append({ type: 'task.closed', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, status: 'done', output: { plan, playrun } } });
         return;
       }
@@ -1028,7 +1063,14 @@ export class Engine implements RuntimeContext {
     const last = ended.at(-1);
     const cands = this.candidates(task, step);
     let next: string | undefined;
-    if (last && last.status === 'failed' && ended.filter((a) => a.actor === last.actor).length < 2) next = last.actor;
+    const triesPerActor = (step as { tries_per_actor?: number } | undefined)?.tries_per_actor ?? 2;
+    // After a failed or timed-out try, wait (doubling each time, up to an hour) when the step asks for it.
+    const backoff = parseDuration((step as { retry_backoff?: string } | undefined)?.retry_backoff, 0);
+    if (last && backoff > 0 && last.endedAt && last.status !== 'passed') {
+      const wait = Math.min(backoff * 2 ** Math.max(0, ended.length - 1), 3_600_000);
+      if (this.now() < new Date(last.endedAt).getTime() + wait) return;
+    }
+    if (last && last.status === 'failed' && ended.filter((a) => a.actor === last.actor).length < triesPerActor) next = last.actor;
     else next = cands.find((c) => !ended.some((a) => a.actor === c));
     if (!next) {
       if (task.status !== 'escalated') {
@@ -1106,6 +1148,8 @@ export class Engine implements RuntimeContext {
         person: goal?.owner ? this.ws.context.people[goal.owner] : undefined,
       },
       goAhead: task.goAhead && task.pendingAction ? { action: task.pendingAction.action, hash: task.goAhead.hash } : undefined,
+      // An approved action keeps one key across every try; other work gets one per attempt.
+      idempotencyKey: task.kind === 'action' && task.pendingAction ? stableId('idem', task.id, task.pendingAction.hash) : stableId('idem', task.id, attempt),
       handoff,
       test: task.test,
     };
@@ -1156,7 +1200,18 @@ export class Engine implements RuntimeContext {
     }
     // mcp: the agent pulls its work; inbox: a person picks it up in the UI.
     if (p) {
-      const tracked = p.catch((e) => this.errors.push(`${actor}: ${(e as Error).message}`)).finally(() => this.inflight.delete(tracked));
+      // An actor that errors (a service down, a bad answer) ends its try at once, so the
+      // retry policy takes over instead of waiting out the give-up time.
+      const failed = async (e: unknown) => {
+        try {
+          await this.refresh();
+          if (this.state.attempts[attempt]?.status !== 'running') return;
+          await this.append({ type: 'attempt.ended', subject: task.id, writer: 'runtime:loop', test: task.test, body: { task: task.id, attempt, status: 'failed', reason: `actor error: ${(e as Error).message}` } });
+        } catch (err) {
+          this.errors.push(`${actor}: ${(e as Error).message}; could not end the try: ${(err as Error).message}`);
+        }
+      };
+      const tracked = p.catch(failed).finally(() => this.inflight.delete(tracked));
       this.inflight.add(tracked);
     }
   }

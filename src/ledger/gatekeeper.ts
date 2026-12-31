@@ -25,7 +25,7 @@ export class ConflictError extends Error {
 }
 
 const RUNTIME_WRITERS: Partial<Record<EntryType, string[]>> = {
-  'playrun.started': ['runtime:loop', 'runtime:listeners', 'runtime:evals'],
+  'playrun.started': ['runtime:loop', 'runtime:listeners', 'runtime:evals', 'runtime:intake'],
   'playrun.step': ['runtime:loop'],
   'playrun.ended': ['runtime:loop'],
   'task.created': ['runtime:loop'],

@@ -12,7 +12,9 @@
     "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "migrate": "tsx src/cli/main.ts migrate",
-    "ui": "tsx src/cli/main.ts ui"
+    "ui": "tsx src/cli/main.ts ui",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/cli/main.js serve"
   },
   "engines": {
     "node": ">=22"

@@ -1,0 +1,47 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: owner
+          POSTGRES_USER: valor_owner
+          POSTGRES_DB: valor_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U valor_owner" --health-interval 5s --health-timeout 5s --health-retries 10
+      mailpit:
+        image: axllent/mailpit:latest
+        ports: ['1025:1025', '8025:8025']
+    env:
+      VALOR_TEST_DB_OWNER_URL: postgres://valor_owner:owner@localhost:5432/valor_test
+      VALOR_TEST_DB_RUNTIME_URL: postgres://valor_runtime:runtime@localhost:5432/valor_test
+      VALOR_DB_RUNTIME_PASSWORD: runtime
+      VALOR_MAIL_API: http://localhost:8025
+      VALOR_MAIL_SMTP: smtp://localhost:1025
+      TEST_HOOK_SECRET: ci-hook-secret
+      TEST_FHIR_SECRET: ci-fhir-secret
+    defaults:
+      run:
+        working-directory: valor-core
+    steps:
+      # The tests run on the example workspaces, checked out beside the core.
+      - uses: actions/checkout@v4
+        with: { path: valor-core }
+      - uses: actions/checkout@v4
+        with: { repository: harishmuk/valor-example-company, path: valor-example-company }
+      - uses: actions/checkout@v4
+        with: { repository: harishmuk/valor-example-customer, path: valor-example-customer }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: valor-core/package-lock.json }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Create the runtime role and schema
+        run: VALOR_DB_OWNER_URL=$VALOR_TEST_DB_OWNER_URL node dist/cli/main.js migrate
+      - run: npm test

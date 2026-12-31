@@ -95,11 +95,22 @@ export function runtimeUrl(): string {
   return requireSecret('VALOR_DB_RUNTIME_URL');
 }
 
-/** Create the schema and grants. Runs as the owner role. */
-export async function migrate(url = ownerUrl(), runtimeRole = 'valor_runtime'): Promise<void> {
+/**
+ * Create the schema and grants. Runs as the owner role. With `runtimePassword`
+ * (on a fresh hosted database), it also creates the runtime role, which may
+ * connect, insert and read the ledger, and nothing else.
+ */
+export async function migrate(url = ownerUrl(), runtimeRole = 'valor_runtime', runtimePassword?: string): Promise<void> {
   const client = new pg.Client({ connectionString: url });
   await client.connect();
   try {
+    if (runtimePassword) {
+      const exists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [runtimeRole]);
+      const pw = runtimePassword.replace(/'/g, "''");
+      await client.query(exists.rowCount ? `ALTER ROLE ${runtimeRole} LOGIN PASSWORD '${pw}'` : `CREATE ROLE ${runtimeRole} LOGIN PASSWORD '${pw}'`);
+      const db = (await client.query('SELECT current_database() AS d')).rows[0].d as string;
+      await client.query(`GRANT CONNECT ON DATABASE "${db}" TO ${runtimeRole}; GRANT USAGE ON SCHEMA public TO ${runtimeRole};`);
+    }
     await client.query(SCHEMA_SQL);
     await client.query(grantSql(runtimeRole));
   } finally {

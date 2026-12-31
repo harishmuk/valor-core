@@ -41,6 +41,8 @@ export interface EngineOptions {
   /** Snapshots of the views for fast start-up (default on); save one every this many entries (default 5000). */
   snapshots?: boolean;
   snapshotEvery?: number;
+  /** How soon running work is looked at again when nothing wakes it (default 60s; a live demo may want 2s). */
+  relookMs?: number;
   /** Most runs and tasks one tick claims from the queue. */
   batch?: number;
   /** When given, the engine registers its workspace's access.yaml with it. */
@@ -325,6 +327,7 @@ export class Engine implements RuntimeContext {
    * re-look time (or for outside replies to be polled) is not wanted.
    */
   async tick(opts: { sweep?: boolean } = {}): Promise<void> {
+    if (this.stopped) return;
     if (this.ticking) return this.ticking;
     this.ticking = this.doTick(opts.sweep ?? false).finally(() => {
       this.ticking = null;
@@ -412,14 +415,15 @@ export class Engine implements RuntimeContext {
    * give-up and wait steps are worked out from the history, so a short re-look is enough.
    */
   private nextLook(subject: string): Date | null {
+    const quick = this.opts.relookMs ?? 60_000; // how soon running work is looked at again (outside replies, read-backs)
     const at = (ms: number) => new Date(this.now() + ms);
     const run = this.state.playruns[subject];
-    if (run) return run.status === 'running' ? at(60_000) : null;
+    if (run) return run.status === 'running' ? at(quick) : null;
     const task = this.state.tasks[subject];
-    if (!task) return at(60_000); // not in this worker's view: never drop what it can't see
+    if (!task) return at(quick); // not in this worker's view: never drop what it can't see
     if (CLOSED.has(task.status)) return null;
     const current = task.attempts.map((id) => this.state.attempts[id]).at(-1);
-    if (current && (current.status === 'running' || current.status === 'submitted')) return at(60_000);
+    if (current && (current.status === 'running' || current.status === 'submitted')) return at(quick);
     if (task.status === 'awaiting_approval' || task.status === 'escalated' || task.kind === 'inbox') return at(15 * 60_000);
     if (task.kind === 'action' && !task.goAhead) return at(15 * 60_000);
     return at(30_000); // open and waiting for an actor with room
@@ -446,10 +450,14 @@ export class Engine implements RuntimeContext {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     await this.stopListening?.();
+    // Let a tick in progress finish, then the actors' work in hand.
+    await this.ticking?.catch(() => {});
     await Promise.allSettled([...this.inflight]);
   }
+  private stopped = false;
 
   playOf(run: PlayRunView): Play {
     const key = `${run.play}@${run.playVersion}`;

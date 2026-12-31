@@ -13,6 +13,8 @@ import { startHooks } from '../ui/hooks.js';
 import { serveMcp } from '../adapters/mcp.js';
 import { makeTestAgents } from '../adapters/testAgents.js';
 import { claudeJudge } from '../runtime/judge.js';
+import { serve } from './serve.js';
+import { secret } from '../util/vault.js';
 import { stableJson } from '../util/ids.js';
 import { extraCommands, uiExtensions } from './extra.js';
 
@@ -67,8 +69,12 @@ async function main() {
   const ws = pos[0] ?? process.env.VALOR_WORKSPACE ?? '.';
   switch (cmd) {
     case 'migrate':
-      await migrate();
+      // On a fresh hosted database, VALOR_DB_RUNTIME_PASSWORD also creates the runtime role.
+      await migrate(undefined, 'valor_runtime', secret('VALOR_DB_RUNTIME_PASSWORD'));
       console.log('ledger ready');
+      return;
+    case 'serve':
+      await serve();
       return;
     case 'summarize': {
       const dir = join(resolve(ws), 'plays');
@@ -145,7 +151,7 @@ async function main() {
   process.exit(process.exitCode ?? 0);
 }
 
-if (process.argv[1]?.match(/main\.ts$|valor(\.mjs)?$/)) {
+if (process.argv[1]?.match(/main\.(ts|js)$|valor(\.mjs)?$/)) {
   main().catch((e) => {
     console.error(e instanceof Error ? e.message : e);
     process.exit(1);

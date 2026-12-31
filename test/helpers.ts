@@ -1,3 +1,5 @@
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { migrate } from '../src/ledger/db.js';
 import { Authz, Ledger } from '../src/ledger/gatekeeper.js';
@@ -37,8 +39,10 @@ export function exampleWorkspace(): { root: string; company: string; customer: s
   const company = join(root, 'valor-example-company');
   const customer = join(root, 'valor-example-customer');
   const filter = (src: string) => !src.includes('/.git');
-  cpSync('/home/claude/valor-example-company', company, { recursive: true, filter });
-  cpSync('/home/claude/valor-example-customer', customer, { recursive: true, filter });
+  // The example repos sit beside this one (as on a laptop and in CI).
+  const siblings = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  cpSync(join(siblings, 'valor-example-company'), company, { recursive: true, filter });
+  cpSync(join(siblings, 'valor-example-customer'), customer, { recursive: true, filter });
   return { root, company, customer, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 

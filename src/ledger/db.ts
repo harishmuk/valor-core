@@ -22,6 +22,19 @@ CREATE INDEX IF NOT EXISTS entries_type ON entries (workspace, type);
 CREATE INDEX IF NOT EXISTS entries_attempt ON entries ((body->>'attempt')) WHERE type = 'attempt.started';
 CREATE INDEX IF NOT EXISTS entries_trigger ON entries (workspace, (body->'trigger'->>'listener'), (body->'trigger'->>'key')) WHERE type = 'playrun.started';
 
+-- What needs the runtime's attention, and when. Not history: derived from the
+-- entries and rebuilt from them at start-up, so it may be updated and deleted.
+CREATE TABLE IF NOT EXISTS work_queue (
+  workspace     text NOT NULL,
+  subject       text NOT NULL,
+  due_at        timestamptz NOT NULL,
+  bump          bigint NOT NULL DEFAULT 0,
+  claimed_by    text,
+  claimed_until timestamptz,
+  PRIMARY KEY (workspace, subject)
+);
+CREATE INDEX IF NOT EXISTS work_queue_due ON work_queue (workspace, due_at);
+
 CREATE OR REPLACE FUNCTION entries_are_append_only() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION 'entries are append-only: % is not allowed', TG_OP;
@@ -43,6 +56,7 @@ REVOKE ALL ON entries FROM PUBLIC;
 REVOKE ALL ON entries FROM ${runtimeRole};
 GRANT SELECT, INSERT ON entries TO ${runtimeRole};
 GRANT USAGE ON SEQUENCE entries_seq_seq TO ${runtimeRole};
+GRANT SELECT, INSERT, UPDATE, DELETE ON work_queue TO ${runtimeRole};
 `;
 }
 

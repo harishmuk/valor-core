@@ -18,6 +18,7 @@ import { compilePlay, guardsFor } from '../compiler/compile.js';
 import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration, stableId } from '../util/ids.js';
+import { WorkQueue } from './queue.js';
 import { conditionsHold, evalFacts, findRow } from './decide.js';
 import { CHECKS } from '../checks/index.js';
 import { playAtVersion } from '../defs/history.js';
@@ -35,6 +36,8 @@ export interface EngineOptions {
   judge?: Judge;
   sources?: Sources;
   tickMs?: number;
+  /** Most runs and tasks one tick claims from the queue. */
+  batch?: number;
   /** When given, the engine registers its workspace's access.yaml with it. */
   authz?: WorkspaceAuthz;
   /** Agent definitions added in memory (for example, local test agents for a demo). */
@@ -133,6 +136,14 @@ export class Engine implements RuntimeContext {
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly playVersions = new Map<string, Play>();
   private ticking: Promise<void> | null = null;
+  private readonly queueWorker: string;
+  private queueCache?: WorkQueue;
+  /** Which runs and tasks need this workspace's attention, shared by every worker. */
+  get queue(): WorkQueue {
+    return (this.queueCache ??= new WorkQueue(this.ledger.pool, this.workspace, this.queueWorker));
+  }
+  /** Runs and tasks this worker has claimed from the queue and worked on. */
+  worked = 0;
   /** Writes this worker backed off from because another worker got there first. */
   conflicts = 0;
   /** Play runs that must use one actor only (eval runs score a chosen actor). */
@@ -144,6 +155,7 @@ export class Engine implements RuntimeContext {
 
   constructor(private readonly opts: EngineOptions) {
     this.ledger = opts.ledger;
+    this.queueWorker = newId('wrk');
     this.evalActor = opts.evalActor;
     this.ws = this.load();
     this.workspace = opts.workspaceId ?? this.ws.name;
@@ -176,6 +188,12 @@ export class Engine implements RuntimeContext {
   async init(): Promise<this> {
     this.state = fold(await this.ledger.read(this.workspace, { includeTest: true }));
     this.registerPlannedPlays();
+    // The queue is derived from the history: make sure every open run and task is on it.
+    const open = [
+      ...Object.values(this.state.playruns).filter((r) => r.status === 'running').map((r) => r.id),
+      ...Object.values(this.state.tasks).filter((t) => !CLOSED.has(t.status)).map((t) => t.id),
+    ];
+    await this.queue.ensure(open);
     return this;
   }
 
@@ -259,9 +277,14 @@ export class Engine implements RuntimeContext {
 
   // ---- the loop -------------------------------------------------------------
 
-  async tick(): Promise<void> {
+  /**
+   * One pass over what is due. With `sweep`, everything open is looked at now,
+   * whatever its due time: for tests, demos and the CLI, where waiting for a
+   * re-look time (or for outside replies to be polled) is not wanted.
+   */
+  async tick(opts: { sweep?: boolean } = {}): Promise<void> {
     if (this.ticking) return this.ticking;
-    this.ticking = this.doTick().finally(() => {
+    this.ticking = this.doTick(opts.sweep ?? false).finally(() => {
       this.ticking = null;
     });
     return this.ticking;
@@ -321,32 +344,54 @@ export class Engine implements RuntimeContext {
     }
   }
 
-  private async doTick(): Promise<void> {
+  private async doTick(sweep: boolean): Promise<void> {
     await this.refresh();
     await this.runListeners();
-    for (const run of Object.values(this.state.playruns)) {
-      if (run.status !== 'running') continue;
+    // Only what is due: woken by an entry, or by the time it asked to be looked at again.
+    const now = new Date(this.now());
+    const dueBy = sweep ? new Date(8.64e15) : now;
+    for (const claimed of await this.queue.claim(now, sweep ? 100_000 : (this.opts.batch ?? 500), 120_000, dueBy)) {
+      this.worked++;
+      let next: Date | null = new Date(this.now() + 60_000);
       try {
-        await this.decided(() => this.advanceRun(run));
+        // Claimed something written after this worker last read: catch up first.
+        if (!this.state.playruns[claimed.subject] && !this.state.tasks[claimed.subject]) await this.refresh();
+        const run = this.state.playruns[claimed.subject];
+        const task = this.state.tasks[claimed.subject];
+        if (run?.status === 'running') await this.decided(() => this.advanceRun(this.state.playruns[run.id]));
+        else if (task && !CLOSED.has(task.status)) await this.decided(() => this.advanceTask(this.state.tasks[task.id]));
+        next = this.nextLook(claimed.subject);
       } catch (e) {
-        this.errors.push(`run ${run.id}: ${(e as Error).message}`);
+        this.errors.push(`${claimed.subject}: ${(e as Error).message}`);
       }
+      await this.queue.release(claimed, next);
     }
-    for (const task of Object.values(this.state.tasks)) {
-      if (CLOSED.has(task.status)) continue;
-      try {
-        await this.decided(() => this.advanceTask(task));
-      } catch (e) {
-        this.errors.push(`task ${task.id}: ${(e as Error).message}`);
-      }
-    }
+  }
+
+  /**
+   * When a run or task needs another look if nothing happens to it first (any entry
+   * about it wakes it straight away). Null once it is closed. Deadlines such as chase,
+   * give-up and wait steps are worked out from the history, so a short re-look is enough.
+   */
+  private nextLook(subject: string): Date | null {
+    const at = (ms: number) => new Date(this.now() + ms);
+    const run = this.state.playruns[subject];
+    if (run) return run.status === 'running' ? at(60_000) : null;
+    const task = this.state.tasks[subject];
+    if (!task) return at(60_000); // not in this worker's view: never drop what it can't see
+    if (CLOSED.has(task.status)) return null;
+    const current = task.attempts.map((id) => this.state.attempts[id]).at(-1);
+    if (current && (current.status === 'running' || current.status === 'submitted')) return at(60_000);
+    if (task.status === 'awaiting_approval' || task.status === 'escalated' || task.kind === 'inbox') return at(15 * 60_000);
+    if (task.kind === 'action' && !task.goAhead) return at(15 * 60_000);
+    return at(30_000); // open and waiting for an actor with room
   }
 
   /** Tick until nothing changes and no actor is still working. For tests, demos and the CLI. */
   async runUntilIdle(maxTicks = 300): Promise<void> {
     for (let i = 0; i < maxTicks; i++) {
       const before = this.state.lastSeq;
-      await this.tick();
+      await this.tick({ sweep: true });
       if (this.inflight.size) await Promise.allSettled([...this.inflight]);
       await this.refresh();
       if (this.state.lastSeq === before && !this.inflight.size) return;

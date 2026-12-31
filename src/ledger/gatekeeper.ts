@@ -102,8 +102,34 @@ export class Ledger {
       [at, e.workspace, e.type, e.subject, e.writer, e.test ?? false, JSON.stringify(e.body)],
     );
     const seq = Number(res.rows[0].seq);
+    await this.wake(client, e);
     await client.query(`SELECT pg_notify('valor_entries', $1)`, [`${e.workspace}:${seq}`]);
     return { seq, at, workspace: e.workspace, type: e.type, subject: e.subject, writer: e.writer, test: e.test ?? false, body: e.body };
+  }
+
+  /**
+   * An entry about a run or a task makes it (and the run a task belongs to) due now
+   * for the runtime, in the same transaction, so no event is ever missed.
+   */
+  private async wake(client: pg.PoolClient, e: NewEntry): Promise<void> {
+    const b = e.body as { playrun?: unknown; task?: unknown };
+    const subjects = [...new Set([e.subject, b.playrun, b.task].filter((x): x is string => typeof x === 'string' && /^(run|task)_/.test(x)))];
+    if (!subjects.length) return;
+    // A task's entries also wake the run it belongs to.
+    const tasks = subjects.filter((x) => x.startsWith('task_'));
+    if (tasks.length) {
+      const r = await client.query(
+        `SELECT DISTINCT body->>'playrun' AS run FROM entries WHERE workspace=$1 AND subject = ANY($2::text[]) AND type='task.created' AND body->>'playrun' IS NOT NULL`,
+        [e.workspace, tasks],
+      );
+      for (const row of r.rows) if (!subjects.includes(row.run)) subjects.push(row.run);
+    }
+    await client.query(
+      `INSERT INTO work_queue (workspace, subject, due_at)
+       SELECT $1, s, '-infinity' FROM unnest($2::text[]) AS s
+       ON CONFLICT (workspace, subject) DO UPDATE SET due_at = '-infinity', bump = work_queue.bump + 1`,
+      [e.workspace, subjects],
+    );
   }
 
   /**

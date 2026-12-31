@@ -19,6 +19,7 @@ import { runChecks } from '../checks/index.js';
 import { CheckResult } from '../ledger/types.js';
 import { newId, parseDuration, stableId } from '../util/ids.js';
 import { WorkQueue } from './queue.js';
+import { latestSnapshot, saveSnapshot } from '../ledger/snapshots.js';
 import { conditionsHold, evalFacts, findRow } from './decide.js';
 import { CHECKS } from '../checks/index.js';
 import { playAtVersion } from '../defs/history.js';
@@ -36,6 +37,9 @@ export interface EngineOptions {
   judge?: Judge;
   sources?: Sources;
   tickMs?: number;
+  /** Snapshots of the views for fast start-up (default on); save one every this many entries (default 5000). */
+  snapshots?: boolean;
+  snapshotEvery?: number;
   /** Most runs and tasks one tick claims from the queue. */
   batch?: number;
   /** When given, the engine registers its workspace's access.yaml with it. */
@@ -142,6 +146,17 @@ export class Engine implements RuntimeContext {
   get queue(): WorkQueue {
     return (this.queueCache ??= new WorkQueue(this.ledger.pool, this.workspace, this.queueWorker));
   }
+  private snapshotSeq = 0;
+  /** Save a snapshot of the views once this many entries have passed since the last one. */
+  async maybeSnapshot(force = false): Promise<boolean> {
+    if (this.opts.snapshots === false) return false;
+    const every = this.opts.snapshotEvery ?? 5000;
+    if (!force && this.state.lastSeq - this.snapshotSeq < every) return false;
+    await this.refresh();
+    await saveSnapshot(this.ledger.pool, this.workspace, this.state);
+    this.snapshotSeq = this.state.lastSeq;
+    return true;
+  }
   /** Runs and tasks this worker has claimed from the queue and worked on. */
   worked = 0;
   /** Writes this worker backed off from because another worker got there first. */
@@ -186,7 +201,13 @@ export class Engine implements RuntimeContext {
   }
 
   async init(): Promise<this> {
-    this.state = fold(await this.ledger.read(this.workspace, { includeTest: true }));
+    // Start from the latest snapshot of the views and read only the entries after it.
+    const snap = this.opts.snapshots === false ? null : await latestSnapshot(this.ledger.pool, this.workspace);
+    if (snap) {
+      this.state = snap;
+      this.snapshotSeq = snap.lastSeq;
+      await this.refresh();
+    } else this.state = fold(await this.ledger.read(this.workspace, { includeTest: true }));
     this.registerPlannedPlays();
     // The queue is derived from the history: make sure every open run and task is on it.
     const open = [
@@ -366,6 +387,7 @@ export class Engine implements RuntimeContext {
       }
       await this.queue.release(claimed, next);
     }
+    await this.maybeSnapshot();
   }
 
   /**

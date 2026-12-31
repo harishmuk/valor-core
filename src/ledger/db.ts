@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS work_queue (
 );
 CREATE INDEX IF NOT EXISTS work_queue_due ON work_queue (workspace, due_at);
 
+-- Folded views at a point in history, so start-up reads only the entries after
+-- the latest one. Derived and disposable: any snapshot can be rebuilt from the entries.
+CREATE TABLE IF NOT EXISTS view_snapshots (
+  workspace  text NOT NULL,
+  seq        bigint NOT NULL,
+  version    text NOT NULL,
+  state      jsonb NOT NULL,
+  made_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace, seq)
+);
+
 CREATE OR REPLACE FUNCTION entries_are_append_only() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION 'entries are append-only: % is not allowed', TG_OP;
@@ -57,6 +68,7 @@ REVOKE ALL ON entries FROM ${runtimeRole};
 GRANT SELECT, INSERT ON entries TO ${runtimeRole};
 GRANT USAGE ON SEQUENCE entries_seq_seq TO ${runtimeRole};
 GRANT SELECT, INSERT, UPDATE, DELETE ON work_queue TO ${runtimeRole};
+GRANT SELECT, INSERT, DELETE ON view_snapshots TO ${runtimeRole};
 `;
 }
 

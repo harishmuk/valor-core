@@ -59,8 +59,11 @@ export interface PlayRunView {
   layer?: string;
   input: Record<string, unknown>;
   status: 'running' | 'done' | 'failed' | 'cancelled';
+  endReason?: string;
+  /** The run that carries on this request, when this one handed it to a saved play. */
+  continuedAs?: string;
   steps: Record<string, { status: 'started' | 'done' | 'failed' | 'skipped'; output?: unknown; at: string; reason?: string }>;
-  outcomes: Record<string, { met: boolean; detail?: string; at: string }>;
+  outcomes: Record<string, { met: boolean; detail?: string; at: string; checks?: { name: string; pass: boolean; detail?: string }[] }>;
   startedAt: string;
   endedAt?: string;
   startedBy: string;
@@ -178,6 +181,8 @@ export function apply(s: State, e: Entry): State {
       if (pr) {
         pr.status = b.status;
         pr.endedAt = at;
+        if (b.reason) pr.endReason = b.reason;
+        if (b.continued_as) pr.continuedAs = b.continued_as;
       }
       break;
     }
@@ -316,7 +321,7 @@ export function apply(s: State, e: Entry): State {
     case 'outcome.observed': {
       const b = e.body as Body<'outcome.observed'>;
       const pr = s.playruns[b.playrun];
-      if (pr) pr.outcomes[b.outcome] = { met: b.met, detail: b.detail, at };
+      if (pr) pr.outcomes[b.outcome] = { met: b.met, detail: b.detail, at, ...(b.checks ? { checks: b.checks } : {}) };
       break;
     }
     case 'record.written': {

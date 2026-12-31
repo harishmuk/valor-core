@@ -252,6 +252,39 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
       return ok('range', `${what} is ${Math.round(v * 10000) / 10000}`);
     },
   },
+  dates: {
+    // A date (or every date in a list) no later than the earliest of not_after, and no
+    // earlier than the latest of not_before. Bounds are paths into the work (lists are
+    // followed: lines.hold_until is every line's), input.<field>, a date, or "today".
+    params: ['path', 'not_after', 'not_before'],
+    run: (s, work, ctx) => {
+      const root = { ...(work as Record<string, unknown>), input: ctx.input };
+      const read = (ref: string): { label: string; ms: number | null }[] => {
+        if (ref === 'today') return [{ label: 'today', ms: Date.parse(new Date().toISOString().slice(0, 10)) }];
+        if (/^\d{4}-\d{2}-\d{2}/.test(ref)) return [{ label: ref, ms: Date.parse(ref) }];
+        return collect(root, ref).map((v) => ({ label: `${ref} ${String(v)}`, ms: typeof v === 'string' || typeof v === 'number' ? (Number.isFinite(Date.parse(String(v))) ? Date.parse(String(v)) : null) : null }));
+      };
+      const refs = (v: unknown) => (v === undefined ? [] : Array.isArray(v) ? v.map(String) : [String(v)]);
+      const subject = read(String(s.path));
+      if (!subject.length) return bad('dates', `${s.path} is missing`);
+      const bad1 = subject.find((d) => d.ms === null);
+      if (bad1) return bad('dates', `${bad1.label} is not a date`);
+      const after = refs(s.not_after).flatMap(read);
+      const before = refs(s.not_before).flatMap(read);
+      const unreadable = [...after, ...before].find((d) => d.ms === null);
+      if (unreadable) return bad('dates', `${unreadable.label} is not a date`);
+      if (refs(s.not_after).length && !after.length) return bad('dates', `nothing to compare with: ${refs(s.not_after).join(', ')} not found`);
+      if (refs(s.not_before).length && !before.length) return bad('dates', `nothing to compare with: ${refs(s.not_before).join(', ')} not found`);
+      const earliest = after.reduce<(typeof after)[number] | undefined>((m, d) => (!m || d.ms! < m.ms! ? d : m), undefined);
+      const latest = before.reduce<(typeof before)[number] | undefined>((m, d) => (!m || d.ms! > m.ms! ? d : m), undefined);
+      for (const d of subject) {
+        if (earliest && d.ms! > earliest.ms!) return bad('dates', `${d.label} is later than ${earliest.label}`);
+        if (latest && d.ms! < latest.ms!) return bad('dates', `${d.label} is earlier than ${latest.label}`);
+      }
+      const bounds = [earliest && `no later than ${earliest.label}`, latest && `no earlier than ${latest.label}`].filter(Boolean).join(' and ');
+      return ok('dates', `${subject.map((d) => d.label).join(', ')}: ${bounds || 'a date'}`);
+    },
+  },
   rubric: {
     params: ['criteria'],
     needs: 'model',
@@ -265,6 +298,15 @@ export const CHECKS: Record<string, { params: string[]; needs?: 'source' | 'mode
   // Action checks: run by the verifier around a go-ahead (see runtime/verifier.ts).
   sent_exactly: { params: ['source', 'query'], needs: 'source', run: () => bad('sent_exactly', 'runs only as an action check') },
 };
+
+/** Every value at a path, following lists on the way: lines.hold_until gives each line's hold_until. */
+function collect(value: unknown, path: string): unknown[] {
+  let cur: unknown[] = [value];
+  for (const part of path.split('.')) {
+    cur = cur.flatMap((v) => (Array.isArray(v) ? v : [v])).map((v) => (v && typeof v === 'object' ? (v as Record<string, unknown>)[part] : undefined));
+  }
+  return cur.flatMap((v) => (Array.isArray(v) ? v : [v])).filter((v) => v !== undefined && v !== null && v !== '');
+}
 
 export async function runChecks(specs: CheckSpec[], work: unknown, ctx: CheckContext): Promise<CheckResult[]> {
   const out: CheckResult[] = [];

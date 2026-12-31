@@ -104,7 +104,18 @@ test('goal-led work: the agent plans in words, the owner approves, the agent wor
     const checked = await planner.changes.check(p.id);
     assert.equal(checked.checks!.compile.filter((d) => d.severity === 'error').length, 0);
     await planner.changes.approve('dana', p.id);
-    assert.equal(engine.ws.goals['box-quotes'].def.play, 'box-quotes-play');
+    // Saved for the requests it fits, not every request: the goal keeps planning each one.
+    assert.equal(engine.ws.goals['box-quotes'].def.play, undefined);
+    assert.deepEqual(engine.ws.goals['box-quotes'].def.plays, ['box-quotes-play']);
+    assert.match(engine.ws.plays['box-quotes-play'].def.applies_when ?? '', /category in a region/);
+
+    // The next request's plan picks the saved play, and the request carries on as a run of it.
+    const next = await engine.startRequest('box-quotes', {}, 'api');
+    await engine.runUntilIdle();
+    const handed = engine.state.playruns[next];
+    assert.equal(engine.state.tasks[handed.plan!].output && (engine.state.tasks[handed.plan!].output as { play?: string }).play, 'box-quotes-play');
+    assert.equal(handed.status, 'cancelled');
+    assert.equal(engine.state.playruns[handed.continuedAs!].play, 'box-quotes-play');
   } finally {
     await h.close();
   }

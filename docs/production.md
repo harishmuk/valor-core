@@ -17,14 +17,30 @@ written for it. This page covers how the core runs at scale and how to deploy it
 
 ## Intake
 
-Any request starts a goal through `engine.startRequest`: with the goal's play, or
-goal-led with its approved plan. Before a plan is approved, requests wait on the
-goal's one plan task; once approved, each runs on its own input.
+Any request starts a goal through `engine.startRequest`: with the goal's one `play`,
+or planned on its own. The request's plan task sees its input and either picks one of
+the goal's saved `plays` whose `applies_when` fits (checked by a model when one is set
+up; the request then carries on as a run of that play, `continued_as`), or writes an
+approach and the kinds of outside action it needs. With `plan_approval: new_actions`
+(the default) a plan goes to the owner only when it has a kind of action no approved
+plan for the goal had; `every` sends each one.
+
+## Handing the result over
+
+A goal's `delivered_by` names the action that hands its result over (`{ action,
+params }`, say a message with `purpose: quote`). When a turn asks for it, VALOR first
+runs the goal's `done_when` on the turn's result, all but checks marked
+`after_delivery: true`. If they pass, the action goes to its guards and a person, and
+`GET /v1/reviews` shows the checks. If not, it never reaches a person: the next turn
+is told why. Other actions (a question to the buyer, a request to a supplier) go out
+mid-work as usual.
 
 - **Request API** (`VALOR_ROLE=api` or `all`), bearer token `VALOR_API_TOKEN`:
   - `POST /v1/requests` `{ goal, input?, documents?: [{ name, type?, content_base64 }], key? }`. The same `key` starts at most one run.
   - `GET /v1/runs/<id>`: status, what each step or turn produced, tasks, cost.
-  - `GET /v1/documents/<id>`: a file that came in with a request.
+  - `GET /v1/documents/<id>`: a file that came in with a request. With the token, or with the signed, expiring link VALOR puts in an agent's brief (`documentLinks`; `serve` sets it from `VALOR_PUBLIC_URL`).
+  - `GET /v1/reviews`, `POST /v1/tasks/<id>/decision`, `POST /v1/tasks/<id>/correction`: what waits on a person, and their answers.
+  - `GET /v1/proposals`, `POST /v1/proposals/<id>/decision`: changes to plays and skills, with the corrections they came from.
   - `GET /v1/catalog`: what the workspace's agents and services can do.
   - `GET /v1/health`.
 - **Mailbox**: a source with `connector: imap` (read-only: nothing is marked or moved) and a listener on it. Attachments are kept as documents; the listener maps message fields into the goal's input.
@@ -67,8 +83,19 @@ Goal-led turns are told the catalog and can hand an agent task to a capability b
 
 Every action a person approves, and every correction with an `after`, becomes an
 eval case. In a play, the case judges the agent step the action's parameters came
-from (`runEvals` includes these cases). Goal-led work is judged on its first turn,
-which must ask for the approved or corrected action (`runGoalEvals`).
+from (`runEvals` includes these cases). Goal-led work (`runGoalEvals`) runs the
+whole request in test mode (nothing is sent; actions no guard blocks count as taken)
+until it hands the result over, then compares the goal's `evals.compare` fields as
+values (action params by name, the result as `result.<path>`), its `evals.judge`
+fields for meaning, and runs the goal's checks on the result.
+
+## Learning from corrections
+
+Corrections on a goal's requests reach the next ones at once: the plan and every turn
+get them as `lessons` in their material. After `learn_after` corrections on requests
+planned one by one, an agent drafts their lesson into a skill; it goes to the owner as
+a proposal, and once approved it is written into the workspace and added to the
+goal's skills.
 
 ## Deploying (Railway or any container host)
 

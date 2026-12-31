@@ -176,6 +176,8 @@ export const Play = z.object({
   steps: z.array(Step).min(1),
   outcomes: z.array(Outcome).default([]),
   first_runs_reviewed: z.number().int().nonnegative().default(0),
+  /** For a play saved under a goal: which requests it fits, in plain words. A request's planner picks it only when it applies. */
+  applies_when: z.string().optional(),
 });
 export type Play = z.infer<typeof Play>;
 
@@ -184,7 +186,25 @@ export const Goal = z.object({
   title: z.string(),
   template: z.boolean().default(false),
   owner: z.string().optional(),
+  /** One play every request runs. */
   play: z.string().optional(),
+  /** Saved plays for some kinds of request (each says when it applies); a request no saved play fits is planned on its own. */
+  plays: z.array(z.string()).default([]),
+  /**
+   * Who approves a request's plan: "every" plan goes to the owner, or only plans with a
+   * kind of outside action no approved plan for this goal had ("new_actions", the
+   * default). Every action still waits on its own guards.
+   */
+  plan_approval: z.enum(['every', 'new_actions']).default('new_actions'),
+  /** After this many corrections on requests planned one by one, an agent drafts the lesson into a skill for the owner to approve. */
+  learn_after: z.number().int().positive().default(3),
+  /**
+   * How requests planned one by one are scored against people's reviews: fields compared
+   * as values (action params by name, the result as result.<path>), and fields compared
+   * for meaning by a model (free text such as an email body). Unset: every short param is
+   * compared and long text is judged.
+   */
+  evals: z.object({ compare: z.array(z.string()).default([]), judge: z.array(z.string()).default([]) }).optional(),
   input: Json.default({}),
   done_when: z.array(CheckSpec).default([]),
   metric: z.string().optional(),
@@ -200,6 +220,14 @@ export const Goal = z.object({
   budget: z.object({ per_run_usd: z.number().positive().optional(), per_day_usd: z.number().positive().optional() }).optional(),
   /** Skills every agent working on this goal without a play gets: the plan, every turn, every task it hands out. */
   skills: z.array(z.string()).default([]),
+  /**
+   * The action that hands the result over (the email with the quote, say): its kind and
+   * the params that mark it. When a turn asks for it, VALOR first runs the goal's
+   * done_when on the turn's result, all but the checks marked after_delivery; it goes to
+   * a person for approval only if they pass. Other actions (a question, a request to a
+   * supplier) go out mid-work as usual.
+   */
+  delivered_by: z.object({ action: z.string(), params: z.record(z.string(), z.unknown()).default({}) }).optional(),
 });
 export type Goal = z.infer<typeof Goal>;
 
@@ -234,7 +262,22 @@ export const Agent = z.object({
     z.object({ type: z.literal('http'), url: z.string() }),
     z.object({ type: z.literal('local'), name: z.string() }),
     // Claude Managed Agents: VALOR starts one session per attempt; the agent hands in with a submit_result tool.
-    z.object({ type: z.literal('managed'), model: z.string().default('claude-sonnet-5-5'), agent_id: z.string().optional(), environment_id: z.string().optional(), toolset: z.boolean().default(true) }),
+    z.object({
+      type: z.literal('managed'),
+      model: z.string().default('claude-sonnet-5-5'),
+      agent_id: z.string().optional(),
+      environment_id: z.string().optional(),
+      toolset: z.boolean().default(true),
+      /**
+       * The network the agent's sandbox gets when VALOR creates its environment (no
+       * environment_id): "unrestricted", or the hosts it may reach. With limited
+       * networking the hosts also bound web search and fetch, so an agent that reads
+       * the open web needs "unrestricted" or its sites listed.
+       */
+      networking: z
+        .union([z.literal('unrestricted'), z.object({ allowed_hosts: z.array(z.string()).default([]), allow_package_managers: z.boolean().default(false), allow_mcp_servers: z.boolean().default(false) })])
+        .optional(),
+    }),
     z.object({ type: z.literal('inbox') }),
   ]),
   rank: z.number().default(10), // lower goes first

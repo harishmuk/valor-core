@@ -130,6 +130,7 @@ export function makeTestAgents(opts: TestAgentOptions): Record<string, LocalAgen
         return c.submit(b, {
           output: {
             title: `Quotes for ${b.input.category} in ${b.input.region}`,
+            applies_when: 'a request for supplier quotes on a product category in a region',
             steps: [
               { id: 'shortlist', kind: 'agent_task', title: 'Shortlist {{shortlist_size}} {{category}} suppliers in {{region}}', skill: 'supplier-research', output: { type: 'record', record_type: 'supplier-shortlist', fields: ['suppliers'] }, done_checks: [{ check: 'count', path: 'suppliers', min: 1 }], chase_after: '10m', give_up_after: '30m' },
               { id: 'draft', kind: 'agent_task', foreach: 'shortlist.suppliers', title: 'Request a quote from {{item.name}}', output: { type: 'draft', fields: ['to', 'subject', 'body'] }, done_checks: [{ check: 'equals', field: 'to', value: '{{item.email}}' }], chase_after: '10m', give_up_after: '30m' },
@@ -137,6 +138,11 @@ export function makeTestAgents(opts: TestAgentOptions): Record<string, LocalAgen
             ],
           },
         });
+      }
+      if (b.kind === 'plan') {
+        // A saved play for this kind of request: use it.
+        const saved = /Saved plays for this goal[^\n]*\n- ([\w-]+): /.exec(b.instructions)?.[1];
+        if (saved) return c.submit(b, { output: { play: saved, why: 'a quote request for a category and region, which this play covers' } });
       }
       if (b.kind === 'plan') return c.submit(b, { output: { approach: 'Shortlist qualified suppliers from the registry, ask each for a quote by email, then collect the replies.', actions: ['message.send'] } });
       if (!m?.turns) return good(b, c);

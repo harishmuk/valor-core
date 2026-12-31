@@ -100,7 +100,7 @@ export interface ReviewCase {
   step?: string;
   input: Record<string, unknown>;
   item?: unknown;
-  reference: { fields: Record<string, unknown>; action?: string };
+  reference: { fields: Record<string, unknown>; action?: string; result?: unknown };
   from: 'approval' | 'correction';
   task: string;
 }
@@ -135,10 +135,12 @@ export function reviewCases(engine: Engine): ReviewCase[] {
       const input = (source.input as { input?: Record<string, unknown> }).input ?? run.input;
       out.set(`${run.id}/${step}/${source.item ?? '-'}`, { id, goal: run.goal, play: run.play, step, input, item: (source.input as { item?: unknown }).item, reference, from, task: taskId });
     } else {
-      // Goal-led: judged on what the agent asks for from the request's input.
-      const { __eval, ...input } = run.input as Record<string, unknown>;
-      void __eval;
-      out.set(`${run.id}/${t.step}`, { id, goal: run.goal, input, reference, from, task: taskId });
+      // Goal-led: judged on what the agent asks for from the request's input, and the result it had then.
+      const input = Object.fromEntries(Object.entries(run.input).filter(([k]) => !k.startsWith('__')));
+      const turnStep = /^(turn-\d+)\.\d+$/.exec(t.step)?.[1];
+      const turn = turnStep ? Object.values(s.tasks).find((x) => x.playrun === run.id && x.step === turnStep) : undefined;
+      const result = (turn?.output as { result?: unknown } | undefined)?.result;
+      out.set(`${run.id}/${t.step}`, { id, goal: run.goal, input, reference: result === undefined ? reference : { ...reference, result }, from, task: taskId });
     }
   };
   for (const a of s.approvals) {
@@ -154,30 +156,76 @@ export function reviewCases(engine: Engine): ReviewCase[] {
   return [...out.values()];
 }
 
+/** Every value at a path, following lists: lines.unit_cost gives each line's. */
+function valuesAt(v: unknown, path: string): unknown[] {
+  let cur: unknown[] = [v];
+  for (const part of path.split('.')) cur = cur.flatMap((x) => (Array.isArray(x) ? x : [x])).map((x) => (x && typeof x === 'object' ? (x as Record<string, unknown>)[part] : undefined));
+  return cur.flatMap((x) => (Array.isArray(x) ? x : [x])).filter((x) => x !== undefined);
+}
+const normValue = (v: unknown) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v)).toLowerCase().replace(/\s+/g, ' ').trim();
+
 /**
- * Score goal-led work against the cases from its reviews: for each, a test run on the
- * case's input with the goal's approved plan, judged on the first turn: the action it
- * asks for must match what the person approved or corrected it to. Writes eval.scored.
+ * Score goal-led work against the cases from its reviews. For each, a test run on the
+ * case's input (nothing is sent; actions no guard blocks count as taken) goes on until
+ * the agent asks to hand the result over, or would wait on the outside world. Its last
+ * request of the case's kind is compared with what the person approved or corrected it
+ * to: the goal's chosen fields as values, free text for meaning (by a model), and the
+ * result must pass the goal's checks. Writes eval.scored.
  */
 export async function runGoalEvals(engine: Engine, goalId: string, opts: { label?: string; actor?: string } = {}): Promise<EvalResult[]> {
-  const plan = Object.values(engine.state.tasks).filter((t) => t.kind === 'plan' && t.step === 'plan' && t.goal === goalId && t.status === 'done').at(-1);
+  const goal = engine.ws.goals[goalId]?.def;
+  if (!goal) throw new Error(`No goal ${goalId}`);
+  // Each case is planned like a request; a plan from a person's approval is reused so the eval asks no one.
+  const plan = Object.values(engine.state.tasks).filter((t) => t.kind === 'plan' && t.step === 'plan' && t.goal === goalId && t.status === 'done' && (t.output as { plan?: unknown } | undefined)?.plan).at(-1);
   if (!plan) throw new Error(`${goalId} has no approved plan to evaluate against`);
   const results: EvalResult[] = [];
   for (const c of reviewCases(engine).filter((r) => r.goal === goalId && !r.step)) {
-    const run = await engine.startGoalRun(goalId, plan.id, 'runtime:evals', { ...c.input, __eval: c.id }, undefined, true);
+    const run = await engine.startGoalRun(goalId, plan.id, 'runtime:evals', { ...c.input, __eval: c.id, ...(c.reference.action ? { __eval_action: c.reference.action } : {}) }, undefined, true);
     if (opts.actor) engine.actorOverride.set(run, opts.actor);
     await engine.runUntilIdle();
-    const turn = Object.values(engine.state.tasks).find((t) => t.playrun === run && t.step === 'turn-1');
-    const requests = ((turn?.output as { requests?: { type: string; action?: { kind: string; params: unknown } }[] } | undefined)?.requests ?? []).filter((r) => r.type === 'action' && r.action && (!c.reference.action || r.action.kind === c.reference.action));
-    const actor = turn?.attempts.map((id) => engine.state.attempts[id]).find((a) => a.status === 'passed')?.actor ?? opts.actor ?? '';
-    let best = { score: 0, detail: turn?.status === 'done' ? `asked for no ${c.reference.action ?? 'action'}` : 'the first turn did not pass' };
-    for (const r of requests) {
-      const s = scoreAgainst({ fields: c.reference.fields }, r.action!.params);
-      if (s.score > best.score) best = s;
-    }
-    await engine.append({ type: 'eval.scored', subject: `goal:${goalId}:${c.id}`, writer: 'runtime:evals', test: true, body: { play: `goal:${goalId}`, version: opts.label ?? 'current', case: c.id, actor, score: best.score, detail: `${c.from}: ${best.detail}` } });
-    results.push({ case: c.id, actor, score: best.score, passed: best.score === 1, detail: best.detail });
     engine.actorOverride.delete(run);
+    const turns = Object.values(engine.state.tasks)
+      .filter((t) => t.playrun === run && /^turn-\d+$/.test(t.step))
+      .sort((a, b) => Number(a.step.slice(5)) - Number(b.step.slice(5)));
+    type Out = { result?: unknown; requests?: { type: string; action?: { kind: string; params: Record<string, unknown> } }[] };
+    const asked = turns.flatMap((t) => ((t.output as Out | undefined)?.requests ?? []).filter((r) => r.type === 'action' && r.action && (!c.reference.action || r.action.kind === c.reference.action)).map((r) => ({ action: r.action!, result: (t.output as Out).result })));
+    const last = asked.at(-1);
+    const actor = turns.flatMap((t) => t.attempts.map((id) => engine.state.attempts[id])).find((a) => a.status === 'passed')?.actor ?? opts.actor ?? '';
+    let score = 0;
+    let detail = turns.length ? `asked for no ${c.reference.action ?? 'action'} in ${turns.length} turn(s)` : 'no turn passed';
+    if (last) {
+      const parts: { name: string; pass: boolean; detail?: string }[] = [];
+      const ref = { ...c.reference.fields, result: c.reference.result };
+      const got = { ...last.action.params, result: last.result };
+      const cfg = goal.evals;
+      const compare = cfg ? cfg.compare : Object.keys(c.reference.fields).filter((k) => normValue(c.reference.fields[k]).length <= 200);
+      const judged = cfg ? cfg.judge : Object.keys(c.reference.fields).filter((k) => normValue(c.reference.fields[k]).length > 200);
+      for (const f of compare) {
+        const want = valuesAt(ref, f).map(normValue);
+        const have = valuesAt(got, f).map(normValue);
+        parts.push({ name: f, pass: want.length > 0 && JSON.stringify(want) === JSON.stringify(have), detail: `${have.join(', ') || 'missing'} vs ${want.join(', ') || 'missing'}` });
+      }
+      for (const f of judged) {
+        const want = valuesAt(ref, f).map(String).join('\n');
+        const have = valuesAt(got, f).map(String).join('\n');
+        if (!engine.judge) {
+          parts.push({ name: f, pass: normValue(want) === normValue(have), detail: 'no model: compared word for word' });
+          continue;
+        }
+        const r = await engine.judge.rubric(`Says the same as this reference in substance: the same numbers, dates, items, commitments and terms; wording may differ. Reference:\n${want}`, have);
+        parts.push({ name: f, pass: r.pass, detail: r.reason });
+      }
+      // And the work behind it must pass the goal's own checks (all but those that need the hand-over done).
+      if (last.result !== undefined) {
+        const checks = await runChecks(goal.done_when.filter((x) => !x.after_delivery), last.result, { input: c.input, sources: engine.sources, judge: engine.judge });
+        const bad = checks.filter((x) => !x.pass);
+        parts.push({ name: "goal's checks", pass: !bad.length, detail: bad.map((x) => `${x.name}: ${x.detail}`).join('; ') || `${checks.length} passed` });
+      }
+      score = parts.length ? parts.filter((p) => p.pass).length / parts.length : 1;
+      detail = parts.map((p) => `${p.pass ? 'ok' : 'off'} ${p.name}${p.pass ? '' : ` (${p.detail})`}`).join('; ');
+    }
+    await engine.append({ type: 'eval.scored', subject: `goal:${goalId}:${c.id}`, writer: 'runtime:evals', test: true, body: { play: `goal:${goalId}`, version: opts.label ?? 'current', case: c.id, actor, score, detail: `${c.from}: ${detail}` } });
+    results.push({ case: c.id, actor, score, passed: score === 1, detail });
   }
   return results;
 }

@@ -36,6 +36,7 @@ export interface ManagedConfig {
   agent_id?: string;
   environment_id?: string;
   toolset: boolean;
+  networking?: 'unrestricted' | { allowed_hosts: string[]; allow_package_managers: boolean; allow_mcp_servers: boolean };
 }
 
 export const SUBMIT_TOOL = {
@@ -81,7 +82,7 @@ export function briefText(b: Brief): string {
 export class AnthropicManagedApi implements ManagedApi {
   private readonly client: Anthropic;
   private agents = new Map<string, string>();
-  private env?: string;
+  private readonly envs = new Map<string, string>();
 
   constructor(apiKey = secret('ANTHROPIC_API_KEY')) {
     if (!apiKey) throw new Error('ANTHROPIC_API_KEY is not in the vault');
@@ -102,11 +103,16 @@ export class AnthropicManagedApi implements ManagedApi {
 
   async ensureEnvironment(cfg: ManagedConfig): Promise<string> {
     if (cfg.environment_id) return cfg.environment_id;
-    if (!this.env) {
-      const e = await this.client.beta.environments.create({ name: 'valor', config: { type: 'cloud', networking: { type: 'limited' } } } as never);
-      this.env = e.id;
+    // One environment per network setting. Without one, the sandbox reaches nothing:
+    // an agent's network access is its own setup, said in its agent file.
+    const n = cfg.networking;
+    const networking = n === 'unrestricted' ? { type: 'unrestricted' } : { type: 'limited', allowed_hosts: n?.allowed_hosts ?? [], allow_package_managers: n?.allow_package_managers ?? false, allow_mcp_servers: n?.allow_mcp_servers ?? false };
+    const key = JSON.stringify(networking);
+    if (!this.envs.has(key)) {
+      const e = await this.client.beta.environments.create({ name: n === 'unrestricted' ? 'valor-open' : n ? 'valor-limited' : 'valor', config: { type: 'cloud', networking } } as never);
+      this.envs.set(key, e.id);
     }
-    return this.env;
+    return this.envs.get(key)!;
   }
 
   async createSession(p: { agent: string; environment: string; title: string; text: string; metadata: Record<string, string> }): Promise<string> {

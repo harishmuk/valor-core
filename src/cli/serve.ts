@@ -36,6 +36,8 @@ export async function serve(): Promise<void> {
     tickMs: Number(process.env.VALOR_TICK_MS ?? 2000),
     relookMs: Number(process.env.VALOR_RELOOK_MS ?? 60000),
     batch: Number(process.env.VALOR_BATCH ?? 500),
+    // A worker on its own still puts signed document links in briefs, pointing at the API.
+    documentLinks: process.env.VALOR_PUBLIC_URL ? { baseUrl: process.env.VALOR_PUBLIC_URL, secret: 'secret://VALOR_API_TOKEN' } : undefined,
   });
   await engine.init();
   const servers: Server[] = [];

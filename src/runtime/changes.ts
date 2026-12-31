@@ -29,8 +29,11 @@ export interface PathChange {
 
 export interface Proposal {
   id: string;
+  /** The play it changes ('' for a change to a skill). */
   play: string;
-  source: 'local' | 'company' | 'learn' | 'new';
+  /** A change to a skill's text: the skill, its new name and description when it is new. */
+  skill?: { id: string; name: string; description: string };
+  source: 'local' | 'company' | 'learn' | 'new' | 'skill';
   title: string;
   /** For a new play saved from a goal's runs: the goal that should use it. */
   goal?: string;
@@ -182,6 +185,19 @@ export class Changes {
     return p;
   }
 
+  /**
+   * Propose new text for a skill (or a new skill) a goal's agents use, drafted from
+   * a person's corrections. It goes to the owner with the corrections it came from;
+   * approved, it is written into this layer (copy and own) and added to the goal's skills.
+   */
+  proposeSkill(skill: { id: string; name: string; description: string }, body: string, title: string, reason: string, goal: string, corrections: number[]): Proposal {
+    const p: Proposal = { id: newId('chg'), play: '', skill, source: 'skill', title, goal, createdAt: this.engine.ledger.clock.now().toISOString(), baseVersion: 0, body, reason, corrections, status: 'open' };
+    this.save(p);
+    writeFileSync(join(this.dir, p.id, 'SKILL.md'), body);
+    commit(this.engine.ws.dir, [join(this.dir, p.id)], `Proposal ${p.id}: ${p.title}`);
+    return p;
+  }
+
   /** Learn withdraws a proposal that did not test better; it never reaches the owner. */
   withdraw(id: string, reason: string): Proposal {
     const p = this.get(id);
@@ -269,6 +285,8 @@ export class Changes {
   /** Why a proposal cannot be approved yet, or null. */
   blockers(p: Proposal): string | null {
     if (p.status !== 'open') return `already ${p.status}`;
+    // A skill's text has no compiler: the owner reads it against the corrections it came from.
+    if (p.source === 'skill') return null;
     if (!p.checks) return 'it must be compiled, scored on its eval cases and replayed on history first';
     if (p.checks.compile.some((d) => d.severity === 'error')) return 'it does not compile';
     if (p.source === 'new') return p.checks.replay.newlyFailing.length ? 'replay found results this play would now fail' : null;
@@ -283,6 +301,7 @@ export class Changes {
     const p = this.get(id);
     const why = this.blockers(p);
     if (why) throw new Error(`Cannot approve: ${why}`);
+    if (p.source === 'skill' && p.skill) return this.approveSkill(person, p, note);
     await this.engine.append({
       type: 'approval.given',
       subject: `play:${p.play}`,
@@ -297,13 +316,41 @@ export class Changes {
     this.save(p);
     const files = [out];
     if (p.source === 'new' && p.goal && this.engine.ws.goals[p.goal]) {
-      // The goal now runs the saved play.
+      // The goal gains a saved play; its planner picks it for the requests it applies to.
       const gp = this.engine.ws.goals[p.goal].path;
       const { data, body } = splitFrontMatter(readFileSync(gp, 'utf8'));
-      writeFileSync(gp, `---\n${YAML.stringify({ ...(data as object), play: p.play }, { lineWidth: 0 })}---\n${body}`);
+      const d = data as { plays?: string[] };
+      writeFileSync(gp, `---\n${YAML.stringify({ ...d, plays: [...new Set([...(d.plays ?? []), p.play])] }, { lineWidth: 0 })}---\n${body}`);
       files.push(gp);
     }
     commit(this.engine.ws.dir, files, `${p.play} v${this.candidate(id).version}: ${p.title} (approved by ${person})`);
+    this.engine.reloadDefinitions();
+    return p;
+  }
+
+  private async approveSkill(person: string, p: Proposal, note?: string): Promise<Proposal> {
+    const sk = p.skill!;
+    await this.engine.append({ type: 'approval.given', subject: `skill:${sk.id}`, writer: `person:${person}`, body: { target: 'proposed_change', change: p.id, decision: 'approve', note } });
+    const current = this.engine.ws.skills[sk.id];
+    const out = join(this.engine.ws.dir, 'skills', sk.id, 'SKILL.md');
+    mkdirSync(join(this.engine.ws.dir, 'skills', sk.id), { recursive: true });
+    const front = { name: current?.name ?? sk.name, description: current?.description ?? sk.description };
+    writeFileSync(out, `---\n${YAML.stringify(front, { lineWidth: 0 })}---\n${readFileSync(join(this.dir, p.id, 'SKILL.md'), 'utf8').trim()}\n`);
+    const files = [out];
+    const goal = p.goal ? this.engine.ws.goals[p.goal] : undefined;
+    if (goal && !goal.def.skills.includes(sk.id)) {
+      // Copy and own: a goal from a lower layer is copied into this one before it changes.
+      const own = goal.path.startsWith(this.engine.ws.dir) ? goal.path : join(this.engine.ws.dir, 'goals', goal.def.id, 'GOAL.md');
+      const { data, body } = splitFrontMatter(readFileSync(goal.path, 'utf8'));
+      const d = data as { skills?: string[] };
+      mkdirSync(join(own, '..'), { recursive: true });
+      writeFileSync(own, `---\n${YAML.stringify({ ...d, skills: [...(d.skills ?? []), sk.id] }, { lineWidth: 0 })}---\n${body}`);
+      files.push(own);
+    }
+    p.status = 'approved';
+    p.decidedBy = person;
+    this.save(p);
+    commit(this.engine.ws.dir, files, `Skill ${sk.id}: ${p.title} (approved by ${person})`);
     this.engine.reloadDefinitions();
     return p;
   }
@@ -312,7 +359,7 @@ export class Changes {
     const p = this.get(id);
     await this.engine.append({
       type: 'approval.given',
-      subject: `play:${p.play}`,
+      subject: p.skill ? `skill:${p.skill.id}` : `play:${p.play}`,
       writer: `person:${person}`,
       body: { target: p.source === 'learn' ? 'proposed_change' : 'definition_change', change: id, decision: 'reject', note },
     });

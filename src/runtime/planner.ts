@@ -25,19 +25,18 @@ export class Planner {
     return t && plan ? { task: t.id, plan } : undefined;
   }
 
-  /** Start the goal: with its play, with its approved plan, or by asking an agent to plan. Returns a run or a plan task id. */
+  /**
+   * Start the goal once: with its play (returns the run), or as a request that is
+   * planned first (returns the request's plan task; the run waits on it).
+   */
   async start(goalId: string, by = 'runtime:loop'): Promise<string> {
     const e = this.engine;
     await e.refresh();
     const goal = e.ws.goals[goalId]?.def;
     if (!goal) throw new Error(`No goal ${goalId}`);
     if (goal.play) return e.startGoal(goalId, by);
-    if (!goal.done_when.length) throw new Error(`${goalId} has no play and no done_when: say what done means first`);
-    const approved = this.approvedPlan(goalId);
-    if (approved) return e.startGoalRun(goalId, approved.task, by);
-    const task = newId('task');
-    await e.append({ type: 'task.created', subject: task, writer: 'runtime:loop', body: { task, goal: goalId, step: 'plan', kind: 'plan', title: `Plan: ${goal.title}`, input: { input: goal.input } } });
-    return task;
+    const run = await e.startRequest(goalId, {}, by);
+    return e.state.playruns[run].plan!;
   }
 
   /** The play VALOR proposed from this goal's runs, once an agent has written it (see the engine's write-play task). */

@@ -4,7 +4,7 @@ import { catalog, Engine } from '../runtime/engine.js';
 import { RefusedError } from '../ledger/gatekeeper.js';
 import { inbox, type TaskView } from '../ledger/views.js';
 import { ConflictError } from '../ledger/gatekeeper.js';
-import { getDocument, putDocument, type DocumentRef } from '../ledger/documents.js';
+import { documentLinkValid, getDocument, putDocument, type DocumentRef } from '../ledger/documents.js';
 import { newId } from '../util/ids.js';
 import { resolveSecret } from '../util/vault.js';
 
@@ -32,6 +32,8 @@ export interface ApiOptions {
  *                                escalations, person tasks; with the request and the work behind each
  *   POST /v1/tasks/<id>/decision { by, decision: approve | reject, note? }
  *   POST /v1/tasks/<id>/correction { by, after, note?, verdict? }  what it should have been
+ *   GET  /v1/proposals           proposed changes to plays and skills, with the corrections behind them
+ *   POST /v1/proposals/<id>/decision { by, decision: approve | reject, note? }
  *
  * Decisions and corrections are written as the person named in `by`; the
  * gatekeeper checks that person's role, as for any other writer.
@@ -66,12 +68,24 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
     }
   };
   const withUrl = (d: DocumentRef) => ({ ...d, url: `${publicUrl}/v1/documents/${d.id}` });
+  // Agents' briefs get signed links to request documents, reached where this API is.
+  engine.documentLinks ??= { baseUrl: publicUrl, secret: tokenRef };
 
   const server = createServer((req, res) => {
     void (async () => {
       const path = new URL(req.url ?? '/', 'http://x').pathname;
       if (req.method === 'GET' && path === '/v1/health') {
         return send(res, 200, { ok: true, workspace: engine.workspace, lastSeq: engine.state.lastSeq, due: await engine.queue.dueCount(new Date(engine.now())) });
+      }
+      // A request document opens with the API token, or with a signed link VALOR put in an agent's brief.
+      const doc = /^\/v1\/documents\/([\w-]+)$/.exec(path);
+      if (req.method === 'GET' && doc) {
+        const q = new URL(req.url ?? '/', 'http://x').searchParams;
+        if (!authorized(req) && !documentLinkValid(doc[1], q.get('exp'), q.get('sig'), resolveSecret(tokenRef), new Date(engine.now()))) return send(res, 401, { error: 'unauthorized' });
+        const d = await getDocument(engine.ledger.pool, engine.workspace, doc[1]);
+        if (!d) return send(res, 404, { error: 'no such document' });
+        res.writeHead(200, { 'content-type': d.type, 'content-length': d.bytes.length, 'content-disposition': `attachment; filename="${d.name.replace(/"/g, '')}"` }).end(d.bytes);
+        return;
       }
       if (!authorized(req)) {
         for await (const _ of req);
@@ -108,13 +122,19 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
       const run = /^\/v1\/runs\/([\w-]+)$/.exec(path);
       if (req.method === 'GET' && run) {
         await engine.refresh();
-        const r = engine.state.playruns[run[1]];
+        // A request handed to a saved play carries on as that play's run: report the run doing the work.
+        let r = engine.state.playruns[run[1]];
         if (!r) return send(res, 404, { error: 'no such run' });
+        const started = r.id;
+        for (let hops = 0; r.continuedAs && engine.state.playruns[r.continuedAs] && hops < 5; hops++) r = engine.state.playruns[r.continuedAs];
         const tasks = Object.values(engine.state.tasks).filter((t) => t.playrun === r.id);
         return send(res, 200, {
           run: r.id,
+          ...(r.id !== started ? { started_as: started } : {}),
           goal: r.goal,
+          play: r.play ?? null,
           status: r.status,
+          ...(r.endReason ? { reason: r.endReason } : {}),
           steps: Object.fromEntries(Object.entries(r.steps).map(([k, v]) => [k, { status: v.status, output: v.output }])),
           outcomes: r.outcomes,
           cost_usd: engine.runCost(r.id),
@@ -127,6 +147,40 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
       if (req.method === 'GET' && path === '/v1/reviews') {
         await engine.refresh();
         return send(res, 200, { reviews: inbox(engine.state).map((t) => review(engine, t)) });
+      }
+
+      // Proposed changes to definitions (a play written from runs, a skill drafted from corrections), for the owner.
+      if (req.method === 'GET' && path === '/v1/proposals') {
+        const { Changes } = await import('../runtime/changes.js');
+        const c = new Changes(engine);
+        return send(res, 200, {
+          proposals: c
+            .list()
+            .filter((p) => p.status === 'open')
+            .map((p) => ({ id: p.id, title: p.title, source: p.source, goal: p.goal, play: p.play || undefined, skill: p.skill, reason: p.reason, created_at: p.createdAt, body: p.body, current: p.skill ? engine.ws.skills[p.skill.id]?.body : undefined, corrections: engine.goalLessons(p.goal ?? '', undefined, Infinity, new Set(p.corrections ?? [])), blocked: c.blockers(p) })),
+        });
+      }
+      const prop = /^\/v1\/proposals\/([\w-]+)\/decision$/.exec(path);
+      if (req.method === 'POST' && prop) {
+        const b = (await readBody(req)) as { by?: unknown; decision?: unknown; note?: unknown };
+        const by = String(b.by ?? '');
+        if (!engine.ws.access.people.some((p) => p.id === by)) return send(res, 400, { error: `by must be a person in access.yaml, not "${by}"` });
+        if (b.decision !== 'approve' && b.decision !== 'reject') return send(res, 400, { error: 'decision is approve or reject' });
+        const { Changes } = await import('../runtime/changes.js');
+        const c = new Changes(engine);
+        try {
+          c.get(prop[1]);
+        } catch {
+          return send(res, 404, { error: 'no such proposal' });
+        }
+        try {
+          const p = b.decision === 'approve' ? await c.approve(by, prop[1], b.note ? String(b.note) : undefined) : await c.reject(by, prop[1], b.note ? String(b.note) : undefined);
+          return send(res, 200, { proposal: p.id, status: p.status });
+        } catch (e) {
+          if (e instanceof RefusedError) return send(res, 403, { error: `refused: ${e.reason}` });
+          if (/^Cannot approve/.test((e as Error).message)) return send(res, 409, { error: (e as Error).message });
+          throw e;
+        }
       }
 
       const decide = /^\/v1\/tasks\/([\w-]+)\/(decision|correction)$/.exec(path);
@@ -155,13 +209,6 @@ export function startApi(engine: Engine, opts: ApiOptions): Promise<Server> {
         return send(res, 200, { task: task.id, status: engine.state.tasks[task.id].status });
       }
 
-      const doc = /^\/v1\/documents\/([\w-]+)$/.exec(path);
-      if (req.method === 'GET' && doc) {
-        const d = await getDocument(engine.ledger.pool, engine.workspace, doc[1]);
-        if (!d) return send(res, 404, { error: 'no such document' });
-        res.writeHead(200, { 'content-type': d.type, 'content-length': d.bytes.length, 'content-disposition': `attachment; filename="${d.name.replace(/"/g, '')}"` }).end(d.bytes);
-        return;
-      }
       for await (const _ of req);
       send(res, 404, { error: 'not found' });
     })().catch((e) => {
@@ -201,6 +248,8 @@ function review(engine: Engine, t: TaskView) {
         : t.kind === 'plan'
           ? t.pendingAction?.action.params
           : t.output,
+    // What VALOR found when it checked the result before putting the delivery to a person.
+    checks: turnStep && run ? run.outcomes[`checked:${turnStep}`]?.checks : undefined,
     notes: t.notes.slice(-5),
     corrections,
     cost_usd: run ? engine.runCost(run.id) : 0,

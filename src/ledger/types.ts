@@ -46,6 +46,8 @@ export const bodySchemas = {
     playrun: z.string(),
     status: z.enum(['done', 'failed', 'cancelled']),
     reason: z.string().optional(),
+    /** The run that carries on this request (a saved play its plan chose). */
+    continued_as: z.string().optional(),
   }),
   'task.created': z.object({
     task: z.string(),
@@ -124,6 +126,8 @@ export const bodySchemas = {
     outcome: z.string(),
     met: z.boolean(),
     detail: z.string().optional(),
+    /** The checks behind it, when there were several (for a person reviewing the work). */
+    checks: z.array(z.object({ name: z.string(), pass: z.boolean(), detail: z.string().optional() })).optional(),
   }),
   'record.written': z.object({
     record: z.string(),
